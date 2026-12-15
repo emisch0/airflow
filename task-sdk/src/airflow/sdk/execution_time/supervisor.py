@@ -19,6 +19,7 @@
 
 from __future__ import annotations
 
+import _thread
 import atexit
 import contextlib
 import functools
@@ -302,10 +303,10 @@ __all__ = [
 
 log: FilteringBoundLogger = structlog.get_logger(logger_name="supervisor")
 
-SIGKILL: signal.Signals = getattr(signal, "SIGKILL", signal.SIGTERM)
+SIGKILL: signal.Signals = getattr(signal, "SIGKILL", signal.SIGABRT)
 """
-``signal.SIGKILL`` where it exists. Windows has no SIGKILL; ``SIGTERM`` already ends a process there
-without letting it clean up, the same as SIGKILL elsewhere.
+``signal.SIGKILL`` where it exists. Windows has no SIGKILL, and there ``SIGINT`` and ``SIGTERM`` ask the
+child to stop (see :class:`WindowsPopenTracker`), so ``SIGABRT`` stands for the hard kill.
 """
 
 HEARTBEAT_TIMEOUT: int = conf.getint("scheduler", "task_instance_heartbeat_timeout")
@@ -760,9 +761,12 @@ def _child_exec_main():
     target = _resolve_child_target(os.environ.pop("_AIRFLOW_CHILD_TARGET", ""))
 
     if sys.platform == "win32":
-        child_requests, child_stdout, child_stderr, child_logs = _receive_shared_sockets(sys.stdin.buffer)
+        child_requests, child_stdout, child_stderr, child_logs, child_stop_requests = _receive_shared_sockets(
+            sys.stdin.buffer
+        )
         # CommsDecoder finds the requests socket here, as Windows has no FD 0 to inherit it on.
         os.environ[_SUPERVISOR_FD_ENV_VAR] = str(child_requests.fileno())
+        _start_stop_request_listener(child_stop_requests)
         _fork_main(child_requests, child_stdout, child_stderr, child_logs, target)
 
     # FDs 0, 1, 2 were remapped onto the socketpairs by posix_spawn's file_actions.
@@ -798,15 +802,60 @@ def _read_exactly(stream: IO[bytes], size: int) -> bytes:
     return data
 
 
-def _receive_shared_sockets(stream: IO[bytes]) -> tuple[socket, socket, socket, socket]:
-    """Rebuild the requests, stdout, stderr and logs sockets that :func:`_send_shared_sockets` sent."""
+def _receive_shared_sockets(stream: IO[bytes]) -> tuple[socket, socket, socket, socket, socket]:
+    """Rebuild the requests, stdout, stderr, logs and stop-request sockets that :func:`_send_shared_sockets` sent."""
     if sys.platform == "win32":
         socks = []
-        for _ in range(4):
+        for _ in range(5):
             (size,) = _SHARED_SOCKET_LENGTH.unpack(_read_exactly(stream, _SHARED_SOCKET_LENGTH.size))
             socks.append(fromshare(_read_exactly(stream, size)))
-        return socks[0], socks[1], socks[2], socks[3]
+        return socks[0], socks[1], socks[2], socks[3], socks[4]
     raise RuntimeError("Sockets shared with socket.share() can only be received on Windows.")
+
+
+_STOP_REQUEST_SIGNALS = frozenset({signal.SIGINT, signal.SIGTERM})
+"""Signals a Windows child is asked to act on over its stop-request socket instead of being killed."""
+
+
+def _get_default_stop_exit_code(sig: signal.Signals) -> int:
+    """
+    Return the exit code a Windows child uses when ``sig`` takes its default action and ends it.
+
+    The shell convention ``128 + signal`` lets :class:`WindowsPopenTracker` report it as ``-signal``.
+    """
+    return 128 + sig
+
+
+def _deliver_stop_request(sig: signal.Signals) -> None:
+    """Act on a stop request in this Windows child as ``sig`` would on POSIX."""
+    handler = signal.getsignal(sig)
+    if handler == signal.SIG_IGN:
+        return
+    if handler in (signal.SIG_DFL, None):
+        os._exit(_get_default_stop_exit_code(sig))
+    # Runs the handler in the main thread, between bytecodes: a blocking call in C code delays it,
+    # and the supervisor's escalation to a hard kill covers a child that never gets there.
+    _thread.interrupt_main(sig)
+
+
+def _listen_for_stop_requests(stop_requests: socket) -> None:
+    """Deliver each stop request the supervisor sends: one byte, the signal number."""
+    while True:
+        try:
+            data = stop_requests.recv(1)
+        except OSError:
+            return
+        if not data:
+            return
+        _deliver_stop_request(signal.Signals(data[0]))
+
+
+def _start_stop_request_listener(stop_requests: socket) -> threading.Thread:
+    thread = threading.Thread(
+        target=_listen_for_stop_requests, args=(stop_requests,), name="airflow-stop-requests", daemon=True
+    )
+    thread.start()
+    return thread
 
 
 def _spawn_windows_child(
@@ -815,11 +864,12 @@ def _spawn_windows_child(
     child_stdout: socket,
     child_stderr: socket,
     child_logs: socket,
+    child_stop_requests: socket,
     *,
     new_process_group: bool,
 ) -> subprocess.Popen[bytes]:
     """
-    Start a fresh interpreter running ``target`` and hand it the child ends of the four sockets.
+    Start a fresh interpreter running ``target`` and hand it the child ends of the five sockets.
 
     Windows cannot place sockets on a child's FDs, so they are duplicated into the child with
     ``socket.share`` and sent over its stdin, which the child reads before anything else.
@@ -834,7 +884,15 @@ def _spawn_windows_child(
     )
     stdin = cast("IO[bytes]", process.stdin)
     try:
-        _send_shared_sockets(stdin, process.pid, child_requests, child_stdout, child_stderr, child_logs)
+        _send_shared_sockets(
+            stdin,
+            process.pid,
+            child_requests,
+            child_stdout,
+            child_stderr,
+            child_logs,
+            child_stop_requests,
+        )
     except BaseException:
         process.kill()
         raise
@@ -907,10 +965,12 @@ class WindowsPopenTracker(ProcessTracker):
     """
     Process tracker for a child started by :func:`_spawn_windows_child`.
 
-    Windows cannot deliver POSIX signals to another process, so every signal ends the child and
-    its descendants (the equivalent of signalling the process group a POSIX child is placed in).
-    The child cannot react to the signal: a task's ``on_kill`` does not run on Windows. The exit
-    code is reported as ``-signal``, as a POSIX child killed by that signal would report it.
+    Windows cannot deliver POSIX signals to another process. ``SIGINT`` and ``SIGTERM`` are sent to
+    the child over its stop-request socket instead, and the child runs its handler for them, so a
+    task's ``on_kill`` runs as on POSIX. Unlike a POSIX process group, the request reaches only the
+    child, not the processes it started. Any other signal ends the child and its descendants at once.
+
+    Exit codes are reported as ``-signal``, as a POSIX child ended by that signal would report them.
 
     :meta private:
     """
@@ -918,9 +978,11 @@ class WindowsPopenTracker(ProcessTracker):
     ProcessNotFound = NeverRaised
     TimeoutExpired = subprocess.TimeoutExpired
 
-    def __init__(self, impl: subprocess.Popen[bytes]) -> None:
+    def __init__(self, impl: subprocess.Popen[bytes], stop_requests: socket | None = None) -> None:
         self._impl = impl
-        self._signal_sent: signal.Signals | None = None
+        self._stop_requests = stop_requests
+        self._stop_requested: signal.Signals | None = None
+        self._killed_by: signal.Signals | None = None
 
     @property
     def pid(self) -> int:
@@ -929,8 +991,20 @@ class WindowsPopenTracker(ProcessTracker):
     def send_signal(self, s: signal.Signals) -> None:
         if self._impl.poll() is not None:
             return
-        if self._signal_sent is None:
-            self._signal_sent = s
+        if s in _STOP_REQUEST_SIGNALS and self._stop_requests is not None:
+            try:
+                self._stop_requests.sendall(bytes([s]))
+            except OSError:
+                # The child no longer reads its requests; it can only be killed now.
+                pass
+            else:
+                self._stop_requested = s
+                return
+        self._kill_tree(s)
+
+    def _kill_tree(self, s: signal.Signals) -> None:
+        if self._killed_by is None:
+            self._killed_by = s
         with suppress(psutil.NoSuchProcess):
             for descendant in psutil.Process(self._impl.pid).children(recursive=True):
                 with suppress(psutil.NoSuchProcess):
@@ -939,8 +1013,14 @@ class WindowsPopenTracker(ProcessTracker):
 
     def wait(self, timeout: float | None) -> int:
         exit_code = self._impl.wait(timeout)
-        if self._signal_sent is not None:
-            return -self._signal_sent
+        if self._stop_requests is not None:
+            self._stop_requests.close()
+        if self._killed_by is not None:
+            return -self._killed_by
+        if self._stop_requested is not None and exit_code == _get_default_stop_exit_code(
+            self._stop_requested
+        ):
+            return -self._stop_requested
         return exit_code
 
 
@@ -1111,16 +1191,24 @@ class WatchedSubprocess:
 
         tracker: ProcessTracker | None = None
         if use_exec and sys.platform == "win32":
-            windows_process = _spawn_windows_child(
-                target,
-                child_requests,
-                child_stdout,
-                child_stderr,
-                child_logs,
-                new_process_group=new_process_group,
-            )
+            child_stop_requests, stop_requests = socketpair()
+            try:
+                windows_process = _spawn_windows_child(
+                    target,
+                    child_requests,
+                    child_stdout,
+                    child_stderr,
+                    child_logs,
+                    child_stop_requests,
+                    new_process_group=new_process_group,
+                )
+            except BaseException:
+                stop_requests.close()
+                raise
+            finally:
+                child_stop_requests.close()
             pid = windows_process.pid
-            tracker = WindowsPopenTracker(windows_process)
+            tracker = WindowsPopenTracker(windows_process, stop_requests)
         elif use_exec:
             # file_actions run as part of the spawn itself -- no forked child to run
             # imperative dup2 code in. All four source FDs here are guaranteed >= 3
@@ -1547,7 +1635,7 @@ class WatchedSubprocess:
             return
 
         # Escalation sequence: SIGINT -> SIGTERM -> SIGKILL
-        escalation_path: list[signal.Signals] = list(dict.fromkeys([signal.SIGINT, signal.SIGTERM, SIGKILL]))
+        escalation_path: list[signal.Signals] = [signal.SIGINT, signal.SIGTERM, SIGKILL]
 
         if force and signal_to_send in escalation_path:
             # Start from `signal_to_send` and escalate to the end of the escalation path

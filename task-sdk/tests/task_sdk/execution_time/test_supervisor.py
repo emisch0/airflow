@@ -7262,7 +7262,9 @@ class _FakeShareableSocket:
 
 class TestWindowsSocketHandOff:
     def test_round_trip(self, monkeypatch):
-        socks = [_FakeShareableSocket(name) for name in ("requests", "stdout", "stderr", "logs")]
+        socks = [
+            _FakeShareableSocket(name) for name in ("requests", "stdout", "stderr", "logs", "stop-requests")
+        ]
         stream = io.BytesIO()
         supervisor._send_shared_sockets(stream, 42, *socks)  # type: ignore[arg-type]
         stream.seek(0)
@@ -7271,7 +7273,13 @@ class TestWindowsSocketHandOff:
 
         received = supervisor._receive_shared_sockets(stream)
 
-        assert received == ("requests-for-42", "stdout-for-42", "stderr-for-42", "logs-for-42")
+        assert received == (
+            "requests-for-42",
+            "stdout-for-42",
+            "stderr-for-42",
+            "logs-for-42",
+            "stop-requests-for-42",
+        )
         assert all(sock.shared_with == [42] for sock in socks)
 
     def test_truncated_hand_off_raises(self, monkeypatch):
@@ -7293,7 +7301,9 @@ class TestWindowsSocketHandOff:
 class TestSpawnWindowsChild:
     @pytest.fixture
     def socks(self):
-        return [_FakeShareableSocket(name) for name in ("requests", "stdout", "stderr", "logs")]
+        return [
+            _FakeShareableSocket(name) for name in ("requests", "stdout", "stderr", "logs", "stop-requests")
+        ]
 
     @mock.patch.object(supervisor.subprocess, "Popen", autospec=True)
     def test_sends_the_sockets_to_the_spawned_bootstrap(self, mock_popen, socks, monkeypatch):
@@ -7321,6 +7331,7 @@ class TestSpawnWindowsChild:
             "stdout-for-4321",
             "stderr-for-4321",
             "logs-for-4321",
+            "stop-requests-for-4321",
         )
 
     @mock.patch.object(supervisor.subprocess, "Popen", autospec=True)
@@ -7383,6 +7394,93 @@ class TestWindowsPopenTracker:
             tracker.wait(timeout=0)
 
 
+_ACTS_ON_STOP_REQUESTS = """
+import signal, socket, sys, time
+from airflow.sdk.execution_time.supervisor import _start_stop_request_listener
+if sys.argv[2] == "handler":
+    signal.signal(signal.SIGTERM, lambda signum, frame: sys.exit(7))
+else:
+    signal.signal(signal.SIGTERM, signal.SIG_DFL)
+_start_stop_request_listener(socket.socket(fileno=int(sys.argv[1])))
+print("ready", flush=True)
+while True:
+    time.sleep(0.05)
+"""
+
+
+@pytest.fixture
+def child_with_stop_requests(request):
+    """A real child listening for stop requests; yields its Popen and the supervisor's end of the socket."""
+    stop_requests, child_end = socket.socketpair()
+    child = subprocess.Popen(
+        [sys.executable, "-c", _ACTS_ON_STOP_REQUESTS, str(child_end.fileno()), request.param],
+        pass_fds=[child_end.fileno()],
+        stdout=subprocess.PIPE,
+    )
+    child_end.close()
+    try:
+        assert child.stdout is not None
+        assert child.stdout.readline() == b"ready\n"
+        yield child, stop_requests
+    finally:
+        if child.poll() is None:
+            child.kill()
+        child.wait(timeout=30)
+        if child.stdout is not None:
+            child.stdout.close()
+        stop_requests.close()
+
+
+class TestWindowsStopRequests:
+    @pytest.mark.parametrize(
+        ("child_with_stop_requests", "expected_exit_code"),
+        [
+            pytest.param("handler", 7, id="handler-runs"),
+            pytest.param("default", -signal.SIGTERM, id="default-action-ends-the-child"),
+        ],
+        indirect=["child_with_stop_requests"],
+    )
+    def test_sigterm_reaches_the_childs_handler(self, child_with_stop_requests, expected_exit_code):
+        child, stop_requests = child_with_stop_requests
+        tracker = supervisor.WindowsPopenTracker(child, stop_requests)
+
+        tracker.send_signal(signal.SIGTERM)
+
+        assert tracker.wait(timeout=30) == expected_exit_code
+
+    @pytest.mark.parametrize("child_with_stop_requests", ["handler"], indirect=True)
+    def test_hard_kill_does_not_ask_the_child(self, child_with_stop_requests):
+        child, stop_requests = child_with_stop_requests
+        tracker = supervisor.WindowsPopenTracker(child, stop_requests)
+
+        tracker.send_signal(supervisor.SIGKILL)
+
+        assert tracker.wait(timeout=30) == -supervisor.SIGKILL
+
+    def test_kills_the_child_when_it_no_longer_reads_requests(self, process_with_grandchild):
+        child, grandchild_pid = process_with_grandchild
+        grandchild = psutil.Process(grandchild_pid)
+        stop_requests = mock.Mock(spec=socket.socket)
+        stop_requests.sendall.side_effect = BrokenPipeError
+        tracker = supervisor.WindowsPopenTracker(child, stop_requests)
+
+        tracker.send_signal(signal.SIGTERM)
+
+        assert tracker.wait(timeout=30) == -signal.SIGTERM
+        grandchild.wait(timeout=30)
+        assert not grandchild.is_running()
+
+    @mock.patch.object(supervisor, "_thread", autospec=True)
+    @mock.patch.object(supervisor.os, "_exit", autospec=True)
+    def test_an_ignored_signal_is_dropped(self, mock_exit, mock_thread, monkeypatch):
+        monkeypatch.setattr(supervisor.signal, "getsignal", lambda sig: signal.SIG_IGN)
+
+        supervisor._deliver_stop_request(signal.SIGTERM)
+
+        mock_exit.assert_not_called()
+        mock_thread.interrupt_main.assert_not_called()
+
+
 class TestWindowsChildSide:
     def test_child_exec_main_receives_sockets_and_names_the_requests_socket(self, monkeypatch):
         requests, peer = socket.socketpair()
@@ -7391,8 +7489,12 @@ class TestWindowsChildSide:
         monkeypatch.delenv("__AIRFLOW_SUPERVISOR_FD", raising=False)
         monkeypatch.setattr(supervisor, "_make_process_nondumpable", lambda: None)
         monkeypatch.setattr(
-            supervisor, "_receive_shared_sockets", lambda stream: (requests, "stdout", "stderr", "logs")
+            supervisor,
+            "_receive_shared_sockets",
+            lambda stream: (requests, "stdout", "stderr", "logs", "stop-requests"),
         )
+        listener = mock.Mock(spec=supervisor._start_stop_request_listener)
+        monkeypatch.setattr(supervisor, "_start_stop_request_listener", listener)
         calls = []
 
         def fake_fork_main(*args):
@@ -7406,6 +7508,7 @@ class TestWindowsChildSide:
                 supervisor._child_exec_main()
             assert calls == [(requests, "stdout", "stderr", "logs", supervisor._subprocess_main)]
             assert os.environ["__AIRFLOW_SUPERVISOR_FD"] == str(requests.fileno())
+            listener.assert_called_once_with("stop-requests")
         finally:
             requests.close()
             peer.close()
@@ -7473,7 +7576,11 @@ class TestWindowsSupervisorSide:
         assert isinstance(proc._process, supervisor.WindowsPopenTracker)
         assert mock_spawn.call_args.args[0] is supervisor._subprocess_main
         assert mock_spawn.call_args.kwargs == {"new_process_group": True}
-        proc._process.send_signal(signal.SIGTERM)
+        # The child end of the stop-request socket is sent; the tracker writes to its peer.
+        child_stop_requests = mock_spawn.call_args.args[5]
+        assert child_stop_requests.fileno() == -1
+        assert proc._process._stop_requests is not None
+        proc._process.send_signal(supervisor.SIGKILL)
 
     def test_should_use_exec_on_windows(self, monkeypatch):
         monkeypatch.setattr(sys, "platform", "win32")
@@ -7506,21 +7613,3 @@ class TestWindowsSupervisorSide:
 
         proc.selector.select.assert_not_called()
         mock_time.sleep.assert_called_once_with(0.5)
-
-    @mock.patch.object(ActivitySubprocess, "_service_subprocess", autospec=True, return_value=None)
-    @mock.patch.object(ActivitySubprocess, "_signal_subprocess", autospec=True)
-    def test_kill_escalation_skips_a_duplicate_sigkill(self, mock_signal, mock_service, monkeypatch):
-        """Where SIGKILL is SIGTERM (Windows), forcing a kill sends SIGTERM once, not twice."""
-        monkeypatch.setattr(supervisor, "SIGKILL", signal.SIGTERM)
-        proc = ActivitySubprocess(
-            process_log=mock.MagicMock(spec=FilteringBoundLogger),
-            id=TI_ID,
-            pid=12345,
-            stdin=mock.Mock(spec=socket.socket),
-            client=mock.Mock(spec=sdk_client.Client),
-            process=mock.Mock(spec=ProcessTracker, pid=12345, ProcessNotFound=psutil.NoSuchProcess),
-        )
-
-        proc.kill(signal.SIGINT, escalation_delay=0, force=True)
-
-        assert [c.args[1] for c in mock_signal.call_args_list] == [signal.SIGINT, signal.SIGTERM]

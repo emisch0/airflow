@@ -132,8 +132,8 @@ _MAX_REJECTION_REASON_LENGTH = 1024
 _REJECTED_CONTENT_REASONS = frozenset({"dag_owned_by_another_bundle", "plugin_not_granted"})
 _SOCKET_HEARTBEAT_INTERVAL_SECONDS = 1.0
 _BUSY_QUEUE_RESCAN_INTERVAL_SECONDS = 5.0
-# Windows has no SIGKILL; SIGTERM already ends a process there without letting it clean up.
-_SIGKILL: signal.Signals = getattr(signal, "SIGKILL", signal.SIGTERM)
+# Must match the Task SDK supervisor's SIGKILL: Windows has no SIGKILL, so SIGABRT stands for the hard kill.
+_SIGKILL: signal.Signals = getattr(signal, "SIGKILL", signal.SIGABRT)
 
 
 class DagBundleLoadError(ValueError):

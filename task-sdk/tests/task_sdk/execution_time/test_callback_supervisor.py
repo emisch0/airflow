@@ -43,8 +43,10 @@ from airflow.sdk.api.client import API_TIMEOUT, CallbackOperations, Client
 from airflow.sdk.api.datamodels._generated import CallbackTerminalState, DagRunState, DagRunType, XComResponse
 from airflow.sdk.exceptions import ErrorType
 from airflow.sdk.execution_time.callback_supervisor import (
+    CallbackStartupDetails,
     CallbackSubprocess,
     Path,
+    _callback_child_main,
     _parse_callback_dag,
     execute_callback,
     supervise_callback,
@@ -65,6 +67,7 @@ from airflow.sdk.execution_time.comms import (
     VariableResult,
     XComResult,
     _RequestFrame,
+    _ResponseFrame,
 )
 from airflow.sdk.execution_time.context import build_deadline_callback_context
 from airflow.sdk.plugins_manager import AirflowPlugin
@@ -659,11 +662,45 @@ class TestCallbackSubprocessStart:
                 "bundle_path": bundle_path,
             }
 
+    def _run_child(self):
+        """Run the child's entry point on the callback the supervisor sent it."""
+        (startup,) = self.mock_super_start.return_value.send_msg.call_args.args
+        comms = self.mock_comms_decoder.__getitem__.return_value.return_value
+        comms._read_frame.return_value = _ResponseFrame(id=0, body=startup.model_dump())
+        self.mock_super_start.call_args.kwargs["target"]()
+
+    def test_start_names_a_top_level_target_and_sends_the_callback(self, base_start_kwargs):
+        """A closure cannot be named for a child started as a fresh interpreter, as on Windows."""
+        CallbackSubprocess.start(
+            **{**base_start_kwargs, "bundle_info": BundleInfo(name="test-bundle", version="1.0")},
+            dag_id="ctx_dag",
+            run_id="ctx_run",
+            deadline_id="abc",
+            deadline_time="2024-06-15T13:00:00+00:00",
+            multi_team=True,
+        )
+
+        assert self.mock_super_start.call_args.kwargs["target"] is _callback_child_main
+        self.mock_super_start.return_value.send_msg.assert_called_once_with(
+            CallbackStartupDetails(
+                callback_path="my_module.my_callback_function",
+                callback_kwargs={"param1": "value1", "param2": 1},
+                dag_rel_path="dags/my_test_dag.py",
+                dag_id="ctx_dag",
+                run_id="ctx_run",
+                deadline_id="abc",
+                deadline_time="2024-06-15T13:00:00+00:00",
+                multi_team=True,
+                bundle_info=BundleInfo(name="test-bundle", version="1.0"),
+            ),
+            request_id=0,
+        )
+
     @pytest.mark.parametrize("callback_kwargs_encoding", [None, "serde"])
     def test_execute_callback_receives_correct_parameters(self, base_start_kwargs, callback_kwargs_encoding):
         """Test that execute_callback receives the correct parameters."""
         CallbackSubprocess.start(**base_start_kwargs, callback_kwargs_encoding=callback_kwargs_encoding)
-        self.mock_super_start.call_args.kwargs["target"]()
+        self._run_child()
 
         self.mock_super_start.assert_called_with(
             id=uuid.UUID(base_start_kwargs["id"]), client=base_start_kwargs["client"], target=ANY, logger=None
@@ -692,7 +729,7 @@ class TestCallbackSubprocessStart:
             deadline_id="abc",
             deadline_time="2024-06-15T13:00:00+00:00",
         )
-        self.mock_super_start.call_args.kwargs["target"]()
+        self._run_child()
 
         comms.send.assert_called_once_with(GetDagRun(dag_id="ctx_dag", run_id="ctx_run"))
         mock_parse.assert_called_once_with("ctx_dag", base_start_kwargs["dag_rel_path"], None, None, ANY)
@@ -722,7 +759,7 @@ class TestCallbackSubprocessStart:
         CallbackSubprocess.start(**base_start_kwargs, dag_id="ctx_dag", run_id="ctx_run")
 
         with pytest.raises(SystemExit) as exc_info:
-            self.mock_super_start.call_args.kwargs["target"]()
+            self._run_child()
 
         assert exc_info.value.code == 1
         self.mock_execute_callback.assert_not_called()
@@ -746,7 +783,7 @@ class TestCallbackSubprocessStart:
             run_id="ctx_run",
         )
 
-        self.mock_super_start.call_args.kwargs["target"]()
+        self._run_child()
 
         assert received_kwargs["n"] == "a"
         assert received_kwargs["context"]["params"] == {"x": "a"}
@@ -774,7 +811,7 @@ class TestCallbackSubprocessStart:
             CallbackSubprocess.start(
                 **base_start_kwargs, dag_id="ctx_dag", run_id="ctx_run", multi_team=multi_team
             )
-            self.mock_super_start.call_args.kwargs["target"]()
+            self._run_child()
             context = self.mock_execute_callback.call_args.kwargs["callback_kwargs"]["context"]
 
             assert hasattr(context["macros"], "team_a_macros") is reachable
@@ -787,7 +824,7 @@ class TestCallbackSubprocessStart:
         adjusted_kwargs = {**base_start_kwargs, "bundle_info": bundle_info}
 
         CallbackSubprocess.start(**adjusted_kwargs)
-        self.mock_super_start.call_args.kwargs["target"]()
+        self._run_child()
 
         self.mock_super_start.assert_called_with(
             id=uuid.UUID(adjusted_kwargs["id"]), client=adjusted_kwargs["client"], target=ANY, logger=None
@@ -819,7 +856,7 @@ class TestCallbackSubprocessStart:
             adjusted_kwargs = {**base_start_kwargs, "bundle_info": bundle_info}
 
             CallbackSubprocess.start(**adjusted_kwargs)
-            self.mock_super_start.call_args.kwargs["target"]()
+            self._run_child()
 
             assert str(mock_bundle_setup["bundle_path"]) in mock_sys_path
 
@@ -830,13 +867,13 @@ class TestCallbackSubprocessStart:
         CallbackSubprocess.start(**base_start_kwargs)
 
         with pytest.raises(SystemExit) as exc_info:
-            self.mock_super_start.call_args.kwargs["target"]()
+            self._run_child()
 
         assert exc_info.value.code == 1
 
     def _run_target_with_context(self, base_start_kwargs, context):
         CallbackSubprocess.start(**{**base_start_kwargs, "callback_kwargs": {"context": context}})
-        self.mock_super_start.call_args.kwargs["target"]()
+        self._run_child()
         return self.mock_execute_callback.call_args.kwargs["callback_kwargs"]["context"]
 
     @pytest.mark.parametrize(
@@ -876,10 +913,7 @@ class TestCallbackSubprocessStart:
 
     @pytest.mark.parametrize("option_value", ["True", "False"])
     def test_start_keeps_bare_fork_regardless_of_exec_option(self, base_start_kwargs, option_value):
-        """
-        ``[core] execute_tasks_new_python_interpreter`` is a task-process opt-in and must not reach the
-        callback child: its target is a closure, which only a bare fork can run.
-        """
+        """``[core] execute_tasks_new_python_interpreter`` is a task-process opt-in and must not reach the callback child."""
         with conf_vars({("core", "execute_tasks_new_python_interpreter"): option_value}):
             CallbackSubprocess.start(**base_start_kwargs)
 
@@ -888,7 +922,9 @@ class TestCallbackSubprocessStart:
     def test_start_imports_task_runner_before_forking(self, base_start_kwargs):
         """The callback child is forked from this process, so it inherits a task runner imported here."""
         calls = []
-        self.mock_super_start.side_effect = lambda **kwargs: calls.append("fork")
+        self.mock_super_start.side_effect = lambda **kwargs: (
+            calls.append("fork") or Mock(spec=CallbackSubprocess)
+        )
 
         with patch(
             "airflow.sdk.execution_time.callback_supervisor._import_task_runner_before_fork",
@@ -898,6 +934,26 @@ class TestCallbackSubprocessStart:
             CallbackSubprocess.start(**base_start_kwargs)
 
         assert calls == ["import task runner", "fork"]
+
+
+class TestCallbackSubprocessRunsTheCallback:
+    @pytest.mark.parametrize(
+        "use_exec", [pytest.param(False, id="fork"), pytest.param(True, id="fresh-interpreter")]
+    )
+    def test_child_runs_the_callback_the_supervisor_sends(self, tmp_path, use_exec):
+        created = tmp_path / "created-by-the-callback"
+
+        proc = CallbackSubprocess.start(
+            id=str(uuid.uuid4()),
+            callback_path="os.makedirs",
+            callback_kwargs={"name": str(created)},
+            dag_rel_path=Path("dags/unused.py"),
+            client=Mock(spec=Client),
+            use_exec=use_exec,
+        )
+
+        assert proc.wait() == 0
+        assert created.is_dir()
 
 
 @pytest.fixture

@@ -26,12 +26,12 @@ import time
 from importlib import import_module
 from importlib.util import module_from_spec, spec_from_file_location
 from pathlib import Path
-from typing import TYPE_CHECKING, Annotated, Any, BinaryIO, ClassVar, Protocol
+from typing import TYPE_CHECKING, Annotated, Any, BinaryIO, ClassVar, Literal, Protocol
 from uuid import UUID
 
 import attrs
 import structlog
-from pydantic import Field, TypeAdapter
+from pydantic import BaseModel, Field, TypeAdapter
 
 from airflow.sdk._shared.module_loading import (
     UNUSUAL_MODULE_PREFIX,
@@ -39,7 +39,7 @@ from airflow.sdk._shared.module_loading import (
     accepts_keyword_args,
     get_unique_dag_module_name,
 )
-from airflow.sdk.api.datamodels._generated import CallbackTerminalState
+from airflow.sdk.api.datamodels._generated import BundleInfo, CallbackTerminalState
 from airflow.sdk.bases.notifier import BaseNotifier
 from airflow.sdk.exceptions import ErrorType
 from airflow.sdk.execution_time.comms import (
@@ -76,11 +76,11 @@ from airflow.sdk.execution_time.supervisor import (
 if TYPE_CHECKING:
     from typing import Self
 
-    from pydantic import BaseModel
     from structlog.typing import FilteringBoundLogger
 
     from airflow.sdk.api.client import Client
     from airflow.sdk.definitions.dag import DAG
+    from airflow.sdk.execution_time.comms import CommsDecoder
 
     # Core (airflow.executors.workloads.base.BundleInfo) and SDK (airflow.sdk.api.datamodels._generated.BundleInfo)
     # are structurally identical, but MyPy treats them as different types. This Protocol makes MyPy happy.
@@ -165,7 +165,7 @@ def execute_callback(
     callback_path: str,
     callback_kwargs: dict,
     dag_rel_path: os.PathLike[str],
-    bundle_path: os.PathLike[str] | None,
+    bundle_path: str | os.PathLike[str] | None,
     log,
     callback_kwargs_encoding: str | None = None,
     render_kwargs: bool = False,
@@ -296,6 +296,120 @@ def _parse_callback_dag(
     return dag
 
 
+class CallbackStartupDetails(BaseModel):
+    """The callback a callback subprocess runs, sent to it by the supervisor once it has started."""
+
+    callback_path: str
+    callback_kwargs: dict[str, Any]
+    callback_kwargs_encoding: str | None = None
+    dag_rel_path: str
+    dag_id: str | None = None
+    run_id: str | None = None
+    deadline_id: str | None = None
+    deadline_time: str | None = None
+    multi_team: bool = False
+    bundle_info: BundleInfo | None = None
+    type: Literal["CallbackStartupDetails"] = "CallbackStartupDetails"
+
+
+def _receive_callback_startup_details(comms: CommsDecoder) -> CallbackStartupDetails:
+    frame = comms._read_frame()
+    return CallbackStartupDetails.model_validate(frame.body)
+
+
+def _callback_child_main() -> None:
+    """
+    Entry point of the callback subprocess.
+
+    A top-level function rather than a closure over the callback, so a child started as a fresh
+    interpreter (always on Windows) can name it: the callback arrives as the first message instead.
+    """
+    from airflow.sdk.execution_time import task_runner
+    from airflow.sdk.execution_time.comms import CommsDecoder, ToTask
+
+    _log = structlog.get_logger(logger_name="callback_runner")
+    comms = CommsDecoder[ToTask, CallbackToSupervisor](log=_log)
+    # The callback can send only CallbackToSupervisor requests; the task runner's comms are typed for a task.
+    task_runner.SUPERVISOR_COMMS = comms  # type: ignore[assignment]
+    startup = _receive_callback_startup_details(comms)
+    _run_callback(startup, _log)
+
+
+def _run_callback(startup: CallbackStartupDetails, _log: FilteringBoundLogger) -> None:
+    from airflow.sdk.execution_time import task_runner
+
+    callback_path = startup.callback_path
+    callback_kwargs = startup.callback_kwargs
+    callback_kwargs_encoding = startup.callback_kwargs_encoding
+    dag_rel_path = Path(startup.dag_rel_path)
+    dag_id = startup.dag_id
+    run_id = startup.run_id
+    bundle_info = startup.bundle_info
+    bundle_path = None
+
+    # If bundle info is provided, initialize the bundle and ensure its path is importable.
+    # This is needed for user-defined callbacks that live inside a DAG bundle rather than
+    # in an installed package or the plugins directory.
+    if bundle_info and bundle_info.name:
+        try:
+            from airflow.dag_processing.bundles.manager import DagBundlesManager
+
+            bundle = DagBundlesManager().get_bundle(
+                name=bundle_info.name,
+                version=bundle_info.version,
+                version_data=bundle_info.version_data,
+            )
+            bundle.initialize()
+            if (bundle_path := str(bundle.path)) not in sys.path:
+                sys.path.append(bundle_path)
+                _log.debug("Added bundle path to sys.path", bundle_name=bundle_info.name, path=bundle_path)
+        except Exception:
+            _log.warning(
+                "Failed to initialize DAG bundle for callback",
+                bundle_name=bundle_info.name,
+                exc_info=True,
+            )
+
+    kwargs = callback_kwargs
+    if dag_id and run_id:
+        try:
+            dag_run = task_runner.SUPERVISOR_COMMS.send(GetDagRun(dag_id=dag_id, run_id=run_id))
+            if not isinstance(dag_run, DagRunResult):
+                raise TypeError(f"Unexpected response type {type(dag_run).__name__}")
+            context = build_deadline_callback_context(
+                dag_run,
+                _parse_callback_dag(dag_id, dag_rel_path, bundle_path, bundle_info, _log),
+                deadline_id=startup.deadline_id,
+                deadline_time=startup.deadline_time,
+                multi_team=startup.multi_team,
+            )
+        except Exception:
+            _log.exception("Could not build the callback context", dag_id=dag_id, run_id=run_id)
+            sys.exit(1)
+        kwargs = {**callback_kwargs, "context": context}
+    elif "context" in callback_kwargs:
+        # Callbacks queued before the upgrade run with the context stored with them.
+        kwargs = {
+            **callback_kwargs,
+            "context": convert_stored_callback_context(callback_kwargs["context"]),
+        }
+
+    # Before rendering, so templates can use it too.
+    _add_xcom_pull_to_context(kwargs)
+    success, error_msg = execute_callback(
+        callback_path=callback_path,
+        callback_kwargs=kwargs,
+        dag_rel_path=dag_rel_path,
+        bundle_path=bundle_path,
+        log=_log,
+        callback_kwargs_encoding=callback_kwargs_encoding,
+        render_kwargs=bool(dag_id and run_id),
+    )
+    if not success:
+        _log.error("Callback failed", error=error_msg)
+        sys.exit(1)
+
+
 @attrs.define(kw_only=True)
 class CallbackSubprocess(WatchedSubprocess):
     """
@@ -333,91 +447,38 @@ class CallbackSubprocess(WatchedSubprocess):
         logger: FilteringBoundLogger | None = None,
         **kwargs,
     ) -> Self:
-        """Fork and start a new subprocess to execute the given callback."""
-
-        # Use a closure to pass callback data to the child process.  Note that this
-        # ONLY works because WatchedSubprocess.start() uses os.fork(), so the child
-        # inherits the parent's memory space and the variables are available directly.
-        def _target():
-            from airflow.sdk.execution_time import task_runner
-            from airflow.sdk.execution_time.comms import CommsDecoder, ToTask
-
-            _log = structlog.get_logger(logger_name="callback_runner")
-            task_runner.SUPERVISOR_COMMS = CommsDecoder[ToTask, CallbackToSupervisor](log=_log)
-            bundle_path = None
-
-            # If bundle info is provided, initialize the bundle and ensure its path is importable.
-            # This is needed for user-defined callbacks that live inside a DAG bundle rather than
-            # in an installed package or the plugins directory.
-            if bundle_info and bundle_info.name:
-                try:
-                    from airflow.dag_processing.bundles.manager import DagBundlesManager
-
-                    bundle = DagBundlesManager().get_bundle(
-                        name=bundle_info.name,
-                        version=bundle_info.version,
-                        version_data=bundle_info.version_data,
-                    )
-                    bundle.initialize()
-                    if (bundle_path := str(bundle.path)) not in sys.path:
-                        sys.path.append(bundle_path)
-                        _log.debug(
-                            "Added bundle path to sys.path", bundle_name=bundle_info.name, path=bundle_path
-                        )
-                except Exception:
-                    _log.warning(
-                        "Failed to initialize DAG bundle for callback",
-                        bundle_name=bundle_info.name,
-                        exc_info=True,
-                    )
-
-            kwargs = callback_kwargs
-            if dag_id and run_id:
-                try:
-                    dag_run = task_runner.SUPERVISOR_COMMS.send(GetDagRun(dag_id=dag_id, run_id=run_id))
-                    if not isinstance(dag_run, DagRunResult):
-                        raise TypeError(f"Unexpected response type {type(dag_run).__name__}")
-                    context = build_deadline_callback_context(
-                        dag_run,
-                        _parse_callback_dag(dag_id, dag_rel_path, bundle_path, bundle_info, _log),
-                        deadline_id=deadline_id,
-                        deadline_time=deadline_time,
-                        multi_team=multi_team,
-                    )
-                except Exception:
-                    _log.exception("Could not build the callback context", dag_id=dag_id, run_id=run_id)
-                    sys.exit(1)
-                kwargs = {**callback_kwargs, "context": context}
-            elif "context" in callback_kwargs:
-                # Callbacks queued before the upgrade run with the context stored with them.
-                kwargs = {
-                    **callback_kwargs,
-                    "context": convert_stored_callback_context(callback_kwargs["context"]),
-                }
-
-            # Before rendering, so templates can use it too.
-            _add_xcom_pull_to_context(kwargs)
-            success, error_msg = execute_callback(
-                callback_path=callback_path,
-                callback_kwargs=kwargs,
-                dag_rel_path=dag_rel_path,
-                bundle_path=bundle_path,
-                log=_log,
-                callback_kwargs_encoding=callback_kwargs_encoding,
-                render_kwargs=bool(dag_id and run_id),
-            )
-            if not success:
-                _log.error("Callback failed", error=error_msg)
-                sys.exit(1)
-
+        """Start a new subprocess and send it the callback to execute."""
         _import_task_runner_before_fork()
-        return super().start(
+        proc = super().start(
             id=UUID(id) if not isinstance(id, UUID) else id,
             client=client,
-            target=_target,
+            target=_callback_child_main,
             logger=logger,
             **kwargs,
         )
+        startup = CallbackStartupDetails(
+            callback_path=callback_path,
+            callback_kwargs=callback_kwargs,
+            callback_kwargs_encoding=callback_kwargs_encoding,
+            dag_rel_path=os.fspath(dag_rel_path),
+            dag_id=dag_id,
+            run_id=run_id,
+            deadline_id=deadline_id,
+            deadline_time=deadline_time,
+            multi_team=multi_team,
+            bundle_info=(
+                BundleInfo(
+                    name=bundle_info.name,
+                    version=bundle_info.version,
+                    version_data=bundle_info.version_data,
+                )
+                if bundle_info
+                else None
+            ),
+        )
+        # The child reads this before it sends any request, as the task process reads StartupDetails.
+        proc.send_msg(startup, request_id=0)
+        return proc
 
     def wait(self) -> int:
         """
