@@ -16,7 +16,10 @@
 # under the License.
 from __future__ import annotations
 
+import ctypes
 import os
+import sys
+import threading
 
 import structlog
 
@@ -71,4 +74,61 @@ class TimeoutPosix:
                 self.log.error("Process timed out", pid=os.getpid())
 
 
-timeout = TimeoutPosix
+class TimeoutWindows:
+    """
+    Timeout for platforms without ``SIGALRM``: To be used in a ``with`` block and timeout its content.
+
+    A timer thread raises ``AirflowTaskTimeout`` asynchronously in the thread that entered the block.
+    The exception is delivered between Python bytecodes, so a blocking call in C code (a socket read,
+    a sleep in an extension) is only interrupted once it returns to Python.
+    """
+
+    def __init__(self, seconds=1, error_message="Timeout"):
+        super().__init__()
+        self.seconds = seconds
+        self.error_message = error_message + ", PID: " + str(os.getpid())
+        self.log = structlog.get_logger(logger_name="task")
+        self._lock = threading.Lock()
+        self._timer: threading.Timer | None = None
+        self._thread_id = 0
+        self._active = False
+        self._timed_out = False
+
+    def handle_timeout(self):
+        error_message = self.error_message
+
+        class _Timeout(AirflowTaskTimeout):
+            # PyThreadState_SetAsyncExc instantiates the class without arguments.
+            def __init__(self):
+                super().__init__(error_message)
+
+        _Timeout.__name__ = _Timeout.__qualname__ = AirflowTaskTimeout.__name__
+
+        with self._lock:
+            if not self._active:
+                return
+            self._timed_out = True
+            ctypes.pythonapi.PyThreadState_SetAsyncExc(
+                ctypes.c_ulong(self._thread_id), ctypes.py_object(_Timeout)
+            )
+
+    def __enter__(self):
+        self._timed_out = False
+        self._thread_id = threading.get_ident()
+        self._active = True
+        self._timer = threading.Timer(self.seconds, self.handle_timeout)
+        self._timer.daemon = True
+        self._timer.start()
+        return self
+
+    def __exit__(self, type_, value, traceback):
+        with self._lock:
+            self._active = False
+        if self._timer is not None:
+            self._timer.cancel()
+            self._timer = None
+        if self._timed_out:
+            self.log.error("Process timed out", pid=os.getpid())
+
+
+timeout = TimeoutWindows if sys.platform == "win32" else TimeoutPosix

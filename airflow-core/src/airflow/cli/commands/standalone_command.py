@@ -21,11 +21,14 @@ import logging
 import os
 import socket
 import subprocess
+import sys
 import threading
 import time
 from collections import deque
+from contextlib import suppress
 from typing import TYPE_CHECKING
 
+import psutil
 from termcolor import colored
 
 from airflow.api_fastapi.app import create_auth_manager
@@ -339,10 +342,32 @@ class SubCommand(threading.Thread):
         for line in self.process.stdout:
             self.parent.output_queue.append((self.name, line))
 
+    windows_stop_timeout: float = 30.0
+    """Seconds a component gets on Windows to finish its own shutdown before its process tree is killed."""
+
     def stop(self):
         """Call to stop this process (and thus this thread)."""
-        if self.process is not None:
+        if self.process is None:
+            return
+        if sys.platform != "win32":
             self.process.terminate()
+            return
+        # terminate() on Windows ends only this process, which would leave its executor workers, task
+        # supervisors and tasks running. Ctrl+C already reached every process attached to the console,
+        # so let the component shut down, and kill what is left of its tree after that.
+        try:
+            self.process.wait(timeout=self.windows_stop_timeout)
+        except subprocess.TimeoutExpired:
+            self._kill_process_tree()
+
+    def _kill_process_tree(self) -> None:
+        if self.process is None:
+            return
+        with suppress(psutil.NoSuchProcess):
+            for descendant in psutil.Process(self.process.pid).children(recursive=True):
+                with suppress(psutil.NoSuchProcess):
+                    descendant.kill()
+        self.process.kill()
 
 
 # Alias for use in the CLI parser

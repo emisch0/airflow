@@ -16,6 +16,8 @@
 # under the License.
 from __future__ import annotations
 
+import re
+import sys
 from collections.abc import Collection, Mapping
 from functools import cache
 from pathlib import PurePosixPath
@@ -107,8 +109,28 @@ def _compile_template(template: str) -> tuple[jinja2.Template | str, bool]:
     return template, "log_position" in fields
 
 
+_WINDOWS_INVALID_FILENAME_CHARACTERS = re.compile(r'[<>:"|?*]')
+
+
+def _make_windows_safe_filename(filename: str) -> str:
+    """
+    Replace the characters a Windows file name cannot contain with ``_``.
+
+    Run ids carry timestamps such as ``manual__2026-01-01T00:00:00+00:00``. On NTFS a ``:`` would
+    instead name an alternate data stream of the file before it, so the log would be unreadable.
+    """
+    return _WINDOWS_INVALID_FILENAME_CHARACTERS.sub("_", filename)
+
+
 def render_task_log_filename(ti, try_number: int, *, context: TaskLogContext) -> str:
     """Render a pinned template and apply its regional address exactly once."""
+    filename = _render_task_log_filename(ti, try_number, context=context)
+    if sys.platform == "win32":
+        return _make_windows_safe_filename(filename)
+    return filename
+
+
+def _render_task_log_filename(ti, try_number: int, *, context: TaskLogContext) -> str:
     template, consumes_position = _compile_template(context.filename_template)
     task_view = _LogTaskView(ti, context.map_index)
     if isinstance(template, jinja2.Template):

@@ -111,7 +111,6 @@ dependencies = [
     'libcst >=1.8.2; python_version < "3.14"',
     'libcst >=1.8.6; python_version >= "3.14"',
     "linkify-it-py>=2.0.0",
-    "lockfile>=0.12.2",
     "methodtools>=0.4.7",
     "natsort>=8.4.0",
     "opentelemetry-api>=1.27.0",
@@ -246,6 +245,7 @@ exclude = [
 [tool.hatch.build.targets.sdist.force-include]
 "../shared/configuration/src/airflow_shared/configuration" = "src/airflow/_shared/configuration"
 "../shared/dagnode/src/airflow_shared/dagnode" = "src/airflow/_shared/dagnode"
+"../shared/file_lock/src/airflow_shared/file_lock" = "src/airflow/_shared/file_lock"
 "../shared/logging/src/airflow_shared/logging" = "src/airflow/_shared/logging"
 "../shared/module_loading/src/airflow_shared/module_loading" = "src/airflow/_shared/module_loading"
 "../shared/observability/src/airflow_shared/observability" = "src/airflow/_shared/observability"
@@ -333,6 +333,7 @@ apache-airflow-devel-common = { workspace = true }
 shared_distributions = [
     "apache-airflow-shared-configuration",
     "apache-airflow-shared-dagnode",
+    "apache-airflow-shared-file-lock",
     "apache-airflow-shared-listeners",
     "apache-airflow-shared-logging",
     "apache-airflow-shared-module-loading",

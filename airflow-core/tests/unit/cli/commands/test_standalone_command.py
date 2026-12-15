@@ -20,10 +20,13 @@ from __future__ import annotations
 import json
 import os
 import subprocess
+import sys
 from collections import deque
+from contextlib import suppress
 from importlib import reload
 from unittest import mock
 
+import psutil
 import pytest
 
 from airflow.cli.commands.standalone_command import StandaloneCommand, SubCommand
@@ -404,3 +407,59 @@ class TestStandaloneCommand:
         env = cmd.calculate_env()
 
         assert "AIRFLOW__CORE__EXECUTOR" not in env
+
+
+_SPAWNS_SLEEPING_GRANDCHILD = """
+import subprocess, sys, time
+grandchild = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(600)"])
+print(grandchild.pid, flush=True)
+time.sleep(600)
+"""
+
+
+class TestSubCommandStopOnWindows:
+    @pytest.fixture
+    def component(self):
+        """A real component process that has started a process of its own, like a scheduler's worker."""
+        process = subprocess.Popen(
+            [sys.executable, "-c", _SPAWNS_SLEEPING_GRANDCHILD], stdout=subprocess.PIPE
+        )
+        grandchild_pid = None
+        try:
+            assert process.stdout is not None
+            grandchild_pid = int(process.stdout.readline())
+            yield process, grandchild_pid
+        finally:
+            if grandchild_pid is not None:
+                with suppress(psutil.NoSuchProcess):
+                    psutil.Process(grandchild_pid).kill()
+            if process.poll() is None:
+                process.kill()
+            process.wait(timeout=30)
+            if process.stdout is not None:
+                process.stdout.close()
+
+    def test_kills_the_process_tree_of_a_component_that_does_not_stop(self, monkeypatch, component):
+        process, grandchild_pid = component
+        grandchild = psutil.Process(grandchild_pid)
+        monkeypatch.setattr(sys, "platform", "win32")
+        cmd = SubCommand(mock.Mock(spec=StandaloneCommand), "scheduler", ["scheduler"], {})
+        cmd.process = process
+        cmd.windows_stop_timeout = 0
+
+        cmd.stop()
+
+        assert process.wait(timeout=30) is not None
+        grandchild.wait(timeout=30)
+        assert not grandchild.is_running()
+
+    def test_leaves_a_component_that_stops_by_itself_alone(self, monkeypatch):
+        monkeypatch.setattr(sys, "platform", "win32")
+        cmd = SubCommand(mock.Mock(spec=StandaloneCommand), "scheduler", ["scheduler"], {})
+        cmd.process = mock.Mock(spec=subprocess.Popen)
+
+        cmd.stop()
+
+        cmd.process.wait.assert_called_once_with(timeout=cmd.windows_stop_timeout)
+        cmd.process.terminate.assert_not_called()
+        cmd.process.kill.assert_not_called()

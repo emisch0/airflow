@@ -36,6 +36,7 @@ from airflow.serialization.serialized_objects import DagSerialization
 from airflow.utils.log.file_task_handler import FileTaskHandler
 from airflow.utils.log.task_log_address import (
     TaskLogContext,
+    _make_windows_safe_filename,
     prepare_task_log_contexts,
     region_log_position,
     render_task_log_filename,
@@ -393,3 +394,28 @@ def test_log_contexts_of_a_dag_run_deleted_meanwhile(dag_maker, session, skip_mi
     else:
         with pytest.raises(KeyError):
             prepare_task_log_contexts(tis, session=session)
+
+
+@pytest.mark.parametrize(
+    ("platform", "expected"),
+    [
+        pytest.param("linux", "run_id=manual__2026-01-01T00:00:00+00:00/attempt=1.log", id="posix"),
+        pytest.param("win32", "run_id=manual__2026-01-01T00_00_00+00_00/attempt=1.log", id="windows"),
+    ],
+)
+def test_run_id_timestamps_are_valid_windows_file_names(monkeypatch, platform, expected):
+    monkeypatch.setattr("sys.platform", platform)
+    ti = SimpleNamespace(
+        dag_id="dag",
+        run_id="manual__2026-01-01T00:00:00+00:00",
+        task_id="task",
+        region_index=-1,
+        try_number=1,
+    )
+    context = TaskLogContext("run_id={{ ti.run_id }}/attempt={{ try_number }}.log", "", "", "", "", -1)
+
+    assert render_task_log_filename(ti, 1, context=context) == expected
+
+
+def test_windows_safe_filename_replaces_every_invalid_character():
+    assert _make_windows_safe_filename('a<b>c:d"e|f?g*h/i') == "a_b_c_d_e_f_g_h/i"

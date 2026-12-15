@@ -150,6 +150,10 @@ def _run_api_server(args, apps: str, num_workers: int, worker_timeout: int, prox
 
     run = _run_api_server_with_uvicorn
     if server_type == "gunicorn":
+        if sys.platform == "win32":
+            raise AirflowConfigException(
+                "The gunicorn server type is not supported on Windows. Set [api] server_type to uvicorn."
+            )
         try:
             import gunicorn  # noqa: F401
             import uvicorn_worker  # noqa: F401

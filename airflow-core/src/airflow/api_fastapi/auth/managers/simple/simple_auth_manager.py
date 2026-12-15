@@ -17,7 +17,6 @@
 # under the License.
 from __future__ import annotations
 
-import fcntl
 import json
 import logging
 import os
@@ -36,6 +35,7 @@ from fastapi.templating import Jinja2Templates
 from sqlalchemy import select
 from termcolor import colored
 
+from airflow._shared.file_lock import LOCK_EX, LOCK_NB, LOCK_UN, flock
 from airflow.api_fastapi.app import AUTH_MANAGER_FASTAPI_APP_PREFIX
 from airflow.api_fastapi.auth.managers.base_auth_manager import BaseAuthManager
 from airflow.api_fastapi.auth.managers.models.resource_details import AccessView, TeamDetails
@@ -194,7 +194,7 @@ class SimpleAuthManager(BaseAuthManager[SimpleAuthManagerUser]):
                     # Non-blocking exclusive lock on this file
                     # Fastapi spins up N workers, so this method is called N times in N different processes
                     # This needs to be called only once so we use the file ``password_file`` as locking mechanism
-                    fcntl.flock(file, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                    flock(file, LOCK_EX | LOCK_NB)
                     passwords = self._get_passwords(stream=file)
                     changed = False
                     for user in users:
@@ -212,7 +212,7 @@ class SimpleAuthManager(BaseAuthManager[SimpleAuthManagerUser]):
                         file.write(json.dumps(passwords) + "\n")
                 finally:
                     # Release lock
-                    fcntl.flock(file, fcntl.LOCK_UN)
+                    flock(file, LOCK_UN)
         except BlockingIOError:
             # The file is locked, another process called this method already, skipping
             pass

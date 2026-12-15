@@ -19,12 +19,13 @@ from __future__ import annotations
 import contextlib
 import os
 import signal
+import threading
 from unittest import mock
 
 import pytest
 
 from airflow.sdk.exceptions import AirflowTaskTimeout
-from airflow.sdk.execution_time.timeout import TimeoutPosix
+from airflow.sdk.execution_time.timeout import TimeoutPosix, TimeoutWindows
 
 requires_sigalrm = pytest.mark.skipif(
     not hasattr(signal, "SIGALRM"), reason="SIGALRM not supported on this platform"
@@ -146,3 +147,55 @@ class TestTimeoutPosix:
             signal.setitimer(signal.ITIMER_REAL, 0)
 
         assert len(get_timeout_lines(captured_logs)) == 1
+
+
+def _spin_until_interrupted(cm) -> None:
+    with cm:
+        while True:
+            pass
+
+
+class TestTimeoutWindows:
+    """TimeoutWindows uses only threads, so it runs on every platform."""
+
+    def test_timeout_happens(self):
+        with pytest.raises(AirflowTaskTimeout, match="Timeout, PID: "):
+            _spin_until_interrupted(TimeoutWindows(seconds=0.1))
+
+    @mock.patch.object(threading, "Timer", autospec=True)
+    def test_exit_cancels_timer(self, mock_timer):
+        tw = TimeoutWindows(seconds=5)
+        with tw:
+            mock_timer.assert_called_once_with(5, tw.handle_timeout)
+            mock_timer.return_value.start.assert_called_once_with()
+        mock_timer.return_value.cancel.assert_called_once_with()
+
+    def test_timer_firing_after_exit_is_ignored(self, captured_logs):
+        tw = TimeoutWindows(seconds=60)
+        with tw:
+            pass
+        tw.handle_timeout()
+        # An exception set asynchronously would surface within the next few bytecodes.
+        for _ in range(1000):
+            pass
+        assert get_timeout_lines(captured_logs) == []
+
+    def test_timeout_in_non_main_thread(self):
+        errors: list[BaseException] = []
+
+        def run():
+            try:
+                _spin_until_interrupted(TimeoutWindows(seconds=0.1))
+            except AirflowTaskTimeout as e:
+                errors.append(e)
+
+        worker = threading.Thread(target=run)
+        worker.start()
+        worker.join(timeout=5)
+        assert not worker.is_alive()
+        assert len(errors) == 1
+
+    def test_logs_when_timed_out(self, captured_logs):
+        with pytest.raises(AirflowTaskTimeout):
+            _spin_until_interrupted(TimeoutWindows(seconds=0.1))
+        assert [line["pid"] for line in get_timeout_lines(captured_logs)] == [os.getpid()]

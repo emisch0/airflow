@@ -51,6 +51,7 @@ from __future__ import annotations
 import asyncio
 import itertools
 import os
+import sys
 import threading
 import traceback
 from collections.abc import Iterator
@@ -254,12 +255,24 @@ class _RequestWorker:
         return self._executor
 
 
+def _get_supervisor_socket_fileno() -> int:
+    """
+    Return the socket the supervisor talks to this process on.
+
+    It is FD 0 on POSIX. Windows cannot place a socket on an FD, so the supervisor names the socket's
+    handle in ``__AIRFLOW_SUPERVISOR_FD`` instead.
+    """
+    if sys.platform == "win32":
+        return int(os.environ["__AIRFLOW_SUPERVISOR_FD"])
+    return 0
+
+
 @attrs.define()
 class CommsDecoder(Generic[ReceiveMsgType, SendMsgType]):
     """Handle communication between the task in this process and the supervisor parent process."""
 
     log: Logger = attrs.field(repr=False, factory=structlog.get_logger)
-    socket: socket = attrs.field(factory=lambda: socket(fileno=0))
+    socket: socket = attrs.field(factory=lambda: socket(fileno=_get_supervisor_socket_fileno()))
 
     resp_decoder: msgspec.msgpack.Decoder[_ResponseFrame] = attrs.field(
         factory=lambda: msgspec.msgpack.Decoder(_ResponseFrame), repr=False

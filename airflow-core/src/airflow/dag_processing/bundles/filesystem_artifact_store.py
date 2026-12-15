@@ -22,13 +22,14 @@ import logging
 import os
 import shutil
 import stat
+import sys
 import tempfile
 import time
 from contextlib import contextmanager, suppress
-from fcntl import LOCK_EX, LOCK_NB, LOCK_UN, flock
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
+from airflow._shared.file_lock import LOCK_EX, LOCK_NB, LOCK_UN, flock
 from airflow.dag_processing.bundles._filesystem import (
     ensure_destination_is_within_root,
     fsync_directory,
@@ -158,12 +159,14 @@ class FilesystemArtifactStore(ArtifactStore):
         with os.fdopen(fd, "r+b") as lock_file:
             # os.open masks the mode with the umask; repair it whenever this publisher
             # owns the file so other members of the publisher group can acquire it.
-            with _raise_storage_error(f"set permissions on publication lock {self._lock_path}"):
-                try:
-                    os.fchmod(fd, stat.S_IMODE(os.fstat(fd).st_mode) | 0o664)
-                except OSError:
-                    if os.fstat(fd).st_uid == os.geteuid():
-                        raise
+            # Windows has no POSIX group permissions to repair.
+            if sys.platform != "win32":
+                with _raise_storage_error(f"set permissions on publication lock {self._lock_path}"):
+                    try:
+                        os.fchmod(fd, stat.S_IMODE(os.fstat(fd).st_mode) | 0o664)
+                    except OSError:
+                        if os.fstat(fd).st_uid == os.geteuid():
+                            raise
             self._acquire_publication_lock(lock_file)
             published = False
             try:

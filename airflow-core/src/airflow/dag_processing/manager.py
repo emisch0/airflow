@@ -132,6 +132,8 @@ _MAX_REJECTION_REASON_LENGTH = 1024
 _REJECTED_CONTENT_REASONS = frozenset({"dag_owned_by_another_bundle", "plugin_not_granted"})
 _SOCKET_HEARTBEAT_INTERVAL_SECONDS = 1.0
 _BUSY_QUEUE_RESCAN_INTERVAL_SECONDS = 5.0
+# Must match the Task SDK supervisor's SIGKILL: Windows has no SIGKILL, so SIGABRT stands for the hard kill.
+_SIGKILL: signal.Signals = getattr(signal, "SIGKILL", signal.SIGABRT)
 
 
 class DagBundleLoadError(ValueError):
@@ -429,7 +431,8 @@ class DagFileProcessorManager(LoggingMixin):
         signal.signal(signal.SIGINT, self._exit_gracefully)
         signal.signal(signal.SIGTERM, self._exit_gracefully)
         # So that we ignore the debug dump signal, making it easier to send
-        signal.signal(signal.SIGUSR2, signal.SIG_IGN)
+        if hasattr(signal, "SIGUSR2"):
+            signal.signal(signal.SIGUSR2, signal.SIG_IGN)
 
     def _get_team_names(self, bundle_names: Collection[str]) -> dict[str, str | None]:
         if not self._multi_team or not bundle_names:
@@ -1957,7 +1960,7 @@ class DagFileProcessorManager(LoggingMixin):
                     ),
                 )
                 processor.accept_callback_starts = False
-                processor.kill(signal.SIGKILL)
+                processor.kill(_SIGKILL)
                 processor.close()
                 self._file_stats.pop(file, None)
 
@@ -2924,7 +2927,7 @@ class DagFileProcessorManager(LoggingMixin):
                 # kill() can drain a queued start request; snapshot permission before stopping the child.
                 started_before_kill = set(processor.started_callbacks)
                 processor.accept_callback_starts = False
-                processor.kill(signal.SIGKILL)
+                processor.kill(_SIGKILL)
 
                 processors_to_remove.append((file, started_before_kill))
 
