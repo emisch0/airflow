@@ -7262,9 +7262,7 @@ class _FakeShareableSocket:
 
 class TestWindowsSocketHandOff:
     def test_round_trip(self, monkeypatch):
-        socks = [
-            _FakeShareableSocket(name) for name in ("requests", "stdout", "stderr", "logs", "stop-requests")
-        ]
+        socks = [_FakeShareableSocket(name) for name in ("requests", "logs", "stop-requests")]
         stream = io.BytesIO()
         supervisor._send_shared_sockets(stream, 42, *socks)  # type: ignore[arg-type]
         stream.seek(0)
@@ -7273,13 +7271,7 @@ class TestWindowsSocketHandOff:
 
         received = supervisor._receive_shared_sockets(stream)
 
-        assert received == (
-            "requests-for-42",
-            "stdout-for-42",
-            "stderr-for-42",
-            "logs-for-42",
-            "stop-requests-for-42",
-        )
+        assert received == ("requests-for-42", "logs-for-42", "stop-requests-for-42")
         assert all(sock.shared_with == [42] for sock in socks)
 
     def test_truncated_hand_off_raises(self, monkeypatch):
@@ -7298,20 +7290,56 @@ class TestWindowsSocketHandOff:
             supervisor._receive_shared_sockets(io.BytesIO())
 
 
+class _ChildPipes:
+    """The child's stdout and stderr pipes, and the supervisor sockets their forwarders write into."""
+
+    def __init__(self):
+        self.out_read, self.out_write = os.pipe()
+        self.err_read, self.err_write = os.pipe()
+        self.child_stdout, self.read_stdout = socket.socketpair()
+        self.child_stderr, self.read_stderr = socket.socketpair()
+
+    def close_writers(self):
+        for fd in (self.out_write, self.err_write):
+            with contextlib.suppress(OSError):
+                os.close(fd)
+
+    def close(self):
+        self.close_writers()
+        self.read_stdout.close()
+        self.read_stderr.close()
+
+
 class TestSpawnWindowsChild:
     @pytest.fixture
-    def socks(self):
+    def pipes(self):
+        pipes = _ChildPipes()
+        yield pipes
+        pipes.close()
+
+    @pytest.fixture
+    def mock_popen(self, pipes):
+        with mock.patch.object(supervisor.subprocess, "Popen", autospec=True) as mock_popen:
+            mock_popen.return_value.stdin = io.BytesIO()
+            mock_popen.return_value.stdout = os.fdopen(pipes.out_read, "rb")
+            mock_popen.return_value.stderr = os.fdopen(pipes.err_read, "rb")
+            mock_popen.return_value.pid = 4321
+            yield mock_popen
+
+    @pytest.fixture
+    def socks(self, pipes):
         return [
-            _FakeShareableSocket(name) for name in ("requests", "stdout", "stderr", "logs", "stop-requests")
+            _FakeShareableSocket("requests"),
+            pipes.child_stdout,
+            pipes.child_stderr,
+            _FakeShareableSocket("logs"),
+            _FakeShareableSocket("stop-requests"),
         ]
 
-    @mock.patch.object(supervisor.subprocess, "Popen", autospec=True)
     def test_sends_the_sockets_to_the_spawned_bootstrap(self, mock_popen, socks, monkeypatch):
         monkeypatch.setattr(subprocess, "CREATE_NEW_PROCESS_GROUP", 0x200, raising=False)
-        stdin = io.BytesIO()
-        stdin.close = lambda: None  # type: ignore[method-assign]
-        mock_popen.return_value.stdin = stdin
-        mock_popen.return_value.pid = 4321
+        stdin = mock_popen.return_value.stdin
+        stdin.close = lambda: None
 
         process = supervisor._spawn_windows_child(supervisor._subprocess_main, *socks, new_process_group=True)
 
@@ -7328,32 +7356,84 @@ class TestSpawnWindowsChild:
         stdin.seek(0)
         assert supervisor._receive_shared_sockets(stdin) == (
             "requests-for-4321",
-            "stdout-for-4321",
-            "stderr-for-4321",
             "logs-for-4321",
             "stop-requests-for-4321",
         )
 
-    @mock.patch.object(supervisor.subprocess, "Popen", autospec=True)
-    def test_stays_in_the_process_group_unless_asked(self, mock_popen, socks):
-        mock_popen.return_value.stdin = io.BytesIO()
-        mock_popen.return_value.pid = 4321
+    def test_forwards_the_childs_stdout_and_stderr_pipes(self, mock_popen, socks, pipes):
+        supervisor._spawn_windows_child(supervisor._subprocess_main, *socks, new_process_group=False)
 
+        assert mock_popen.call_args.kwargs["stdout"] == subprocess.PIPE
+        assert mock_popen.call_args.kwargs["stderr"] == subprocess.PIPE
+        os.write(pipes.out_write, b"to stdout\n")
+        os.write(pipes.err_write, b"to stderr\n")
+        pipes.close_writers()
+        assert _read_until_eof(pipes.read_stdout) == b"to stdout\n"
+        assert _read_until_eof(pipes.read_stderr) == b"to stderr\n"
+
+    def test_stays_in_the_process_group_unless_asked(self, mock_popen, socks):
         supervisor._spawn_windows_child(supervisor._subprocess_main, *socks, new_process_group=False)
 
         assert mock_popen.call_args.kwargs["creationflags"] == 0
 
-    @mock.patch.object(supervisor.subprocess, "Popen", autospec=True)
     def test_kills_the_child_when_the_hand_off_fails(self, mock_popen, socks):
-        mock_popen.return_value.stdin = io.BytesIO()
-        mock_popen.return_value.pid = 4321
-        socks[2].share = mock.Mock(spec=socks[2].share, side_effect=OSError("share failed"))  # type: ignore[method-assign]
+        socks[3].share = mock.Mock(spec=socks[3].share, side_effect=OSError("share failed"))
 
         with pytest.raises(OSError, match="share failed"):
             supervisor._spawn_windows_child(supervisor._subprocess_main, *socks, new_process_group=False)
 
         mock_popen.return_value.kill.assert_called_once_with()
         assert mock_popen.return_value.stdin.closed
+
+
+def _read_until_eof(sock: socket.socket) -> bytes:
+    sock.settimeout(30)
+    chunks = []
+    while chunk := sock.recv(65536):
+        chunks.append(chunk)
+    return b"".join(chunks)
+
+
+_WRITES_TO_FDS_DIRECTLY = """
+import os
+os.write(1, b"C-level stdout\\n")
+os.write(2, b"C-level stderr\\n")
+"""
+
+
+class TestForwardPipeToSocket:
+    def test_captures_what_a_process_writes_to_its_fds(self):
+        child_stdout, read_stdout = socket.socketpair()
+        child_stderr, read_stderr = socket.socketpair()
+        process = subprocess.Popen(
+            [sys.executable, "-c", _WRITES_TO_FDS_DIRECTLY], stdout=subprocess.PIPE, stderr=subprocess.PIPE
+        )
+        try:
+            supervisor._start_pipe_forwarder(process.stdout, child_stdout, "test-stdout")
+            supervisor._start_pipe_forwarder(process.stderr, child_stderr, "test-stderr")
+
+            assert _read_until_eof(read_stdout) == b"C-level stdout\n"
+            assert _read_until_eof(read_stderr) == b"C-level stderr\n"
+            assert process.wait(timeout=30) == 0
+        finally:
+            read_stdout.close()
+            read_stderr.close()
+
+    def test_keeps_draining_the_pipe_after_the_supervisor_stops_reading(self):
+        read_fd, write_fd = os.pipe()
+        child_end, supervisor_end = socket.socketpair()
+        supervisor_end.close()
+        forwarder = supervisor._start_pipe_forwarder(os.fdopen(read_fd, "rb"), child_end, "test-stdout")
+        try:
+            # Several times what the pipe and socket buffers hold: a forwarder that stopped reading
+            # would leave this write blocked.
+            with os.fdopen(write_fd, "wb") as writer:
+                writer.write(b"x" * (8 * 1024 * 1024))
+        finally:
+            forwarder.join(timeout=30)
+
+        assert not forwarder.is_alive()
+        assert child_end.fileno() == -1
 
 
 class TestWindowsPopenTracker:
@@ -7489,9 +7569,7 @@ class TestWindowsChildSide:
         monkeypatch.delenv("__AIRFLOW_SUPERVISOR_FD", raising=False)
         monkeypatch.setattr(supervisor, "_make_process_nondumpable", lambda: None)
         monkeypatch.setattr(
-            supervisor,
-            "_receive_shared_sockets",
-            lambda stream: (requests, "stdout", "stderr", "logs", "stop-requests"),
+            supervisor, "_receive_shared_sockets", lambda stream: (requests, "logs", "stop-requests")
         )
         listener = mock.Mock(spec=supervisor._start_stop_request_listener)
         monkeypatch.setattr(supervisor, "_start_stop_request_listener", listener)
@@ -7506,35 +7584,37 @@ class TestWindowsChildSide:
         try:
             with pytest.raises(SystemExit):
                 supervisor._child_exec_main()
-            assert calls == [(requests, "stdout", "stderr", "logs", supervisor._subprocess_main)]
+            assert calls == [(requests, None, None, "logs", supervisor._subprocess_main)]
             assert os.environ["__AIRFLOW_SUPERVISOR_FD"] == str(requests.fileno())
             listener.assert_called_once_with("stop-requests")
         finally:
             requests.close()
             peer.close()
 
-    def test_std_streams_write_to_the_supervisor_sockets(self, monkeypatch):
-        out_child, out_parent = socket.socketpair()
-        err_child, err_parent = socket.socketpair()
+    def test_std_streams_are_line_buffered_utf8_on_the_pipes(self, monkeypatch):
+        out_read, out_write = os.pipe()
+        err_read, err_write = os.pipe()
+        stdout = io.TextIOWrapper(os.fdopen(out_write, "wb"), encoding="cp1252")
+        stderr = io.TextIOWrapper(os.fdopen(err_write, "wb"), encoding="cp1252")
         monkeypatch.setattr(sys, "platform", "win32")
         monkeypatch.setattr(sys, "stdin", sys.stdin)
-        monkeypatch.setattr(sys, "stdout", sys.stdout)
-        monkeypatch.setattr(sys, "stderr", sys.stderr)
+        monkeypatch.setattr(sys, "stdout", stdout)
+        monkeypatch.setattr(sys, "stderr", stderr)
         try:
-            supervisor._reopen_std_io_handles(None, out_child, err_child)
-            print("to stdout")
-            print("to stderr", file=sys.stderr)
-            sys.stdout.close()
-            sys.stderr.close()
-            sys.stdin.close()
-            out_child.close()
-            err_child.close()
+            supervisor._reopen_std_io_handles(None, None, None)
+            print("to stdout \u2713")
+            print("to stderr \u2713", file=sys.stderr)
 
-            assert out_parent.recv(100) == b"to stdout\n"
-            assert err_parent.recv(100) == b"to stderr\n"
+            # Read before closing: line buffering, not the close, must have flushed the lines.
+            assert os.read(out_read, 100) == "to stdout \u2713\n".encode()
+            assert os.read(err_read, 100) == "to stderr \u2713\n".encode()
+            assert sys.stdin.read() == ""
         finally:
-            out_parent.close()
-            err_parent.close()
+            sys.stdin.close()
+            stdout.close()
+            stderr.close()
+            os.close(out_read)
+            os.close(err_read)
 
     @mock.patch("airflow.sdk.log.configure_logging", autospec=True)
     @mock.patch("airflow.sdk.log.reset_logging", autospec=True)
@@ -7580,6 +7660,13 @@ class TestWindowsSupervisorSide:
         child_stop_requests = mock_spawn.call_args.args[5]
         assert child_stop_requests.fileno() == -1
         assert proc._process._stop_requests is not None
+        # The forwarding threads, not start(), close the child ends of stdout and stderr.
+        child_stdout, child_stderr = mock_spawn.call_args.args[2:4]
+        assert child_stdout.fileno() != -1
+        assert child_stderr.fileno() != -1
+        assert mock_spawn.call_args.args[4].fileno() == -1
+        child_stdout.close()
+        child_stderr.close()
         proc._process.send_signal(supervisor.SIGKILL)
 
     def test_should_use_exec_on_windows(self, monkeypatch):

@@ -430,7 +430,7 @@ def _reopen_std_io_handles(child_stdin, child_stdout, child_stderr):
     # Ensure that sys.stdout et al (and the underlying filehandles for C libraries etc) are connected to the
     # pipes from the supervisor
     if sys.platform == "win32":
-        _reopen_std_io_handles_windows(child_stdout, child_stderr)
+        _reopen_std_io_handles_windows()
         return
     for handle_name, fd, sock, mode in (
         # Yes, we want to re-open stdin in write mode! This is cause it is a bi-directional socket, so we can
@@ -449,16 +449,20 @@ def _reopen_std_io_handles(child_stdin, child_stdout, child_stderr):
         setattr(sys, handle_name, handle)
 
 
-def _reopen_std_io_handles_windows(child_stdout: socket, child_stderr: socket) -> None:
+def _reopen_std_io_handles_windows() -> None:
     """
-    Point ``sys.stdout`` and ``sys.stderr`` at the supervisor's sockets.
+    Set up ``sys.stdout`` and ``sys.stderr`` of a Windows child, whose FDs 1 and 2 are already pipes.
 
-    A socket cannot be placed on FDs 1 and 2 on Windows, so only Python-level writes are captured:
-    output that C code writes to the FDs directly goes to the supervisor's own console instead.
+    A socket cannot be placed on FDs 1 and 2 on Windows, so the supervisor starts the child with
+    pipes there instead (see :func:`_spawn_windows_child`). Python sees a pipe as a file: without
+    line buffering a task's prints would only reach the log when the buffer fills.
     """
+    # FD 0 is the pipe the sockets were handed over on, which the supervisor has closed.
     sys.stdin = open(os.devnull)
-    sys.stdout = child_stdout.makefile("w", buffering=1, encoding="utf-8", errors="backslashreplace")
-    sys.stderr = child_stderr.makefile("w", buffering=1, encoding="utf-8", errors="backslashreplace")
+    for stream in (sys.stdout, sys.stderr):
+        cast("io.TextIOWrapper", stream).reconfigure(
+            encoding="utf-8", errors="backslashreplace", line_buffering=True
+        )
 
 
 def _get_last_chance_stderr() -> TextIO:
@@ -564,8 +568,8 @@ def _make_process_nondumpable() -> None:
 
 def _fork_main(
     requests: socket,
-    child_stdout: socket,
-    child_stderr: socket,
+    child_stdout: socket | None,
+    child_stderr: socket | None,
     log_fd: int | socket,
     target: Callable[[], None],
 ) -> NoReturn:
@@ -676,8 +680,8 @@ own ``file_actions`` (``POSIX_SPAWN_DUP2``): 0 (requests/stdin), 1 (stdout),
 needed, since the remapping runs as part of the spawn itself.
 
 Windows has neither ``fork`` nor ``posix_spawn``: there the child is started with
-:class:`subprocess.Popen` and receives its sockets through ``socket.share()`` instead of
-inherited FDs (see :func:`_spawn_windows_child`).
+:class:`subprocess.Popen`, with pipes on its stdout and stderr, and receives its other
+sockets through ``socket.share()`` instead of inherited FDs (see :func:`_spawn_windows_child`).
 
 Task execution (``ActivitySubprocess``), the DAG processor
 (``DagFileProcessorProcess``) and the triggerer (``TriggerRunnerSupervisor``)
@@ -761,13 +765,12 @@ def _child_exec_main():
     target = _resolve_child_target(os.environ.pop("_AIRFLOW_CHILD_TARGET", ""))
 
     if sys.platform == "win32":
-        child_requests, child_stdout, child_stderr, child_logs, child_stop_requests = _receive_shared_sockets(
-            sys.stdin.buffer
-        )
+        child_requests, child_logs, child_stop_requests = _receive_shared_sockets(sys.stdin.buffer)
         # CommsDecoder finds the requests socket here, as Windows has no FD 0 to inherit it on.
         os.environ[_SUPERVISOR_FD_ENV_VAR] = str(child_requests.fileno())
         _start_stop_request_listener(child_stop_requests)
-        _fork_main(child_requests, child_stdout, child_stderr, child_logs, target)
+        # stdout and stderr are pipes the child was started with, not sockets.
+        _fork_main(child_requests, None, None, child_logs, target)
 
     # FDs 0, 1, 2 were remapped onto the socketpairs by posix_spawn's file_actions.
     child_requests = socket(fileno=0)
@@ -802,14 +805,14 @@ def _read_exactly(stream: IO[bytes], size: int) -> bytes:
     return data
 
 
-def _receive_shared_sockets(stream: IO[bytes]) -> tuple[socket, socket, socket, socket, socket]:
-    """Rebuild the requests, stdout, stderr, logs and stop-request sockets that :func:`_send_shared_sockets` sent."""
+def _receive_shared_sockets(stream: IO[bytes]) -> tuple[socket, socket, socket]:
+    """Rebuild the requests, logs and stop-request sockets that :func:`_send_shared_sockets` sent."""
     if sys.platform == "win32":
         socks = []
-        for _ in range(5):
+        for _ in range(3):
             (size,) = _SHARED_SOCKET_LENGTH.unpack(_read_exactly(stream, _SHARED_SOCKET_LENGTH.size))
             socks.append(fromshare(_read_exactly(stream, size)))
-        return socks[0], socks[1], socks[2], socks[3], socks[4]
+        return socks[0], socks[1], socks[2]
     raise RuntimeError("Sockets shared with socket.share() can only be received on Windows.")
 
 
@@ -858,6 +861,29 @@ def _start_stop_request_listener(stop_requests: socket) -> threading.Thread:
     return thread
 
 
+_PIPE_READ_SIZE = 65536
+
+
+def _forward_pipe_to_socket(pipe: IO[bytes], sock: socket) -> None:
+    """Copy what the child writes to ``pipe`` into ``sock`` until every writer has closed the pipe, then close both."""
+    forwarding = True
+    with pipe, sock:
+        while chunk := os.read(pipe.fileno(), _PIPE_READ_SIZE):
+            if not forwarding:
+                continue
+            try:
+                sock.sendall(chunk)
+            except OSError:
+                # The supervisor stopped reading. Keep draining, or a child writing to the full pipe would hang.
+                forwarding = False
+
+
+def _start_pipe_forwarder(pipe: IO[bytes], sock: socket, name: str) -> threading.Thread:
+    thread = threading.Thread(target=_forward_pipe_to_socket, args=(pipe, sock), name=name, daemon=True)
+    thread.start()
+    return thread
+
+
 def _spawn_windows_child(
     target: Callable[[], None],
     child_requests: socket,
@@ -869,30 +895,29 @@ def _spawn_windows_child(
     new_process_group: bool,
 ) -> subprocess.Popen[bytes]:
     """
-    Start a fresh interpreter running ``target`` and hand it the child ends of the five sockets.
+    Start a fresh interpreter running ``target``, connected to the child ends of the five sockets.
 
-    Windows cannot place sockets on a child's FDs, so they are duplicated into the child with
-    ``socket.share`` and sent over its stdin, which the child reads before anything else.
+    Windows cannot place sockets on a child's FDs. The requests, logs and stop-request sockets are
+    duplicated into the child with ``socket.share`` and sent over its stdin, which the child reads
+    before anything else. FDs 1 and 2 are pipes instead, so output that C code or the child's own
+    subprocesses write there is captured too; a thread per pipe copies it into ``child_stdout`` and
+    ``child_stderr``, which it owns from here on and closes when the pipe closes.
     """
     child_env = dict(os.environ, _AIRFLOW_CHILD_TARGET=f"{target.__module__}:{target.__qualname__}")
     process = subprocess.Popen(
         [sys.executable, "-c", _CHILD_EXEC_BOOTSTRAP],
         env=child_env,
         stdin=subprocess.PIPE,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
         # Like a POSIX process group of its own: Ctrl+C in the console does not reach the child.
         creationflags=subprocess.CREATE_NEW_PROCESS_GROUP if new_process_group else 0,  # type: ignore[attr-defined]
     )
+    _start_pipe_forwarder(cast("IO[bytes]", process.stdout), child_stdout, "airflow-child-stdout")
+    _start_pipe_forwarder(cast("IO[bytes]", process.stderr), child_stderr, "airflow-child-stderr")
     stdin = cast("IO[bytes]", process.stdin)
     try:
-        _send_shared_sockets(
-            stdin,
-            process.pid,
-            child_requests,
-            child_stdout,
-            child_stderr,
-            child_logs,
-            child_stop_requests,
-        )
+        _send_shared_sockets(stdin, process.pid, child_requests, child_logs, child_stop_requests)
     except BaseException:
         process.kill()
         raise
@@ -1282,7 +1307,11 @@ class WatchedSubprocess:
 
         # Close the remaining parent-end of the sockets we've passed to the child. We still have the
         # other end of the pair open
-        cls._close_unused_sockets(child_stdout, child_stderr, child_logs)
+        if sys.platform == "win32":
+            # The threads forwarding the child's stdout and stderr pipes own these and close them.
+            cls._close_unused_sockets(child_logs)
+        else:
+            cls._close_unused_sockets(child_stdout, child_stderr, child_logs)
 
         logger = logger or cast("FilteringBoundLogger", structlog.get_logger(logger_name="task").bind())
         proc = cls(
