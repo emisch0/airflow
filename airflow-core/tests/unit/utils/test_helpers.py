@@ -19,7 +19,9 @@ from __future__ import annotations
 
 import itertools
 import re
+import sys
 from typing import TYPE_CHECKING
+from unittest import mock
 
 import pytest
 
@@ -290,3 +292,87 @@ class SchedulerJobRunner(MockJobRunner):
 
 class TriggererJobRunner(MockJobRunner):
     job_type = "TriggererJob"
+
+
+class TestPromptWithTimeout:
+    @pytest.mark.parametrize(
+        ("typed", "default", "expected"),
+        [
+            pytest.param("y", None, True, id="yes"),
+            pytest.param("NO", None, False, id="no"),
+            pytest.param("", False, False, id="default"),
+        ],
+    )
+    def test_answer_before_timeout(self, monkeypatch, typed, default, expected):
+        monkeypatch.setattr("builtins.input", lambda: typed)
+        assert (
+            helpers.prompt_with_timeout("Sure?", timeout=5, default=default, output_fn=lambda _: None)
+            is expected
+        )
+
+    @pytest.mark.parametrize("platform", ["linux", "win32"])
+    @mock.patch.object(helpers, "_ask_yesno_until_deadline_windows", autospec=True, return_value=None)
+    @mock.patch.object(helpers, "_ask_yesno_until_alarm", autospec=True, return_value=None)
+    def test_timeout_raises(self, mock_alarm, mock_windows, monkeypatch, platform):
+        monkeypatch.setattr(sys, "platform", platform)
+        with pytest.raises(TimeoutError, match="Timeout 4s reached"):
+            helpers.prompt_with_timeout("Sure?", timeout=4, output_fn=lambda _: None)
+
+    @mock.patch.object(helpers, "_ask_yesno_until_deadline_windows", autospec=True, return_value=True)
+    def test_uses_console_reader_on_windows(self, mock_reader, monkeypatch):
+        monkeypatch.setattr(sys, "platform", "win32")
+        assert helpers.prompt_with_timeout("Sure?", timeout=4, default=False) is True
+        mock_reader.assert_called_once_with("Sure?", 4, False, print)
+
+
+class _FakeConsole:
+    """Stands in for ``msvcrt``: replays ``keys`` as typed characters, then reports no key pressed."""
+
+    def __init__(self, keys: str):
+        self._keys = list(keys)
+        self.echoed: list[str] = []
+
+    def kbhit(self) -> bool:
+        return bool(self._keys)
+
+    def getwche(self) -> str:
+        return self._keys.pop(0)
+
+    def putwch(self, char: str) -> None:
+        self.echoed.append(char)
+
+
+class TestAskYesnoUntilDeadlineWindows:
+    @pytest.mark.parametrize(
+        ("keys", "default", "expected", "retries"),
+        [
+            pytest.param("y\r", None, True, 0, id="yes"),
+            pytest.param("No\r", None, False, 0, id="no"),
+            pytest.param("\r", False, False, 0, id="default"),
+            pytest.param("x\b\by\r", None, True, 0, id="backspace"),
+            pytest.param("maybe\ry\r", None, True, 1, id="retry-after-invalid"),
+        ],
+    )
+    def test_reads_answer(self, monkeypatch, keys, default, expected, retries):
+        monkeypatch.setattr(sys, "platform", "win32")
+        monkeypatch.setattr(helpers, "msvcrt", _FakeConsole(keys), raising=False)
+        output: list[str] = []
+
+        answer = helpers._ask_yesno_until_deadline_windows("Sure?", 5, default, output.append)
+
+        assert answer is expected
+        assert output == ["Sure?"] + ["Please respond with y/yes or n/no."] * retries
+
+    @mock.patch.object(helpers, "time", autospec=True)
+    def test_returns_none_at_deadline(self, mock_time, monkeypatch):
+        monkeypatch.setattr(sys, "platform", "win32")
+        monkeypatch.setattr(helpers, "msvcrt", _FakeConsole(""), raising=False)
+        mock_time.monotonic.side_effect = [0.0, 1.0, 5.0]
+
+        assert helpers._ask_yesno_until_deadline_windows("Sure?", 5, None, lambda _: None) is None
+        mock_time.sleep.assert_called_once_with(0.05)
+
+    def test_refuses_to_run_off_windows(self, monkeypatch):
+        monkeypatch.setattr(sys, "platform", "linux")
+        with pytest.raises(RuntimeError, match="only on Windows"):
+            helpers._ask_yesno_until_deadline_windows("Sure?", 5, None, lambda _: None)

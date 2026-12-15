@@ -21,6 +21,8 @@ import copy
 import itertools
 import re
 import signal
+import sys
+import time
 from collections.abc import Callable, Generator, Iterable, MutableMapping
 from typing import TYPE_CHECKING, Any, TypeVar, overload
 from urllib.parse import urljoin
@@ -28,8 +30,10 @@ from urllib.parse import urljoin
 from lazy_object_proxy import Proxy
 
 from airflow.configuration import conf
-from airflow.exceptions import AirflowException
 from airflow.serialization.definitions.notset import is_arg_set
+
+if sys.platform == "win32":
+    import msvcrt
 
 if TYPE_CHECKING:
     from datetime import datetime
@@ -62,35 +66,84 @@ def validate_key(k: str, max_length: int = 250):
         raise ValueError(f"The key {k!r} must not contain consecutive dots ('..') to prevent path traversal")
 
 
+def _interpret_yesno(choice: str, default: bool | None) -> bool | None:
+    """Return the answer ``choice`` stands for, or None when it is not a valid answer."""
+    choice = choice.strip().lower()
+    if choice == "" and default is not None:
+        return default
+    if choice in {"yes", "y"}:
+        return True
+    if choice in {"no", "n"}:
+        return False
+    return None
+
+
 def ask_yesno(question: str, default: bool | None = None, output_fn=print) -> bool:
     """Get a yes or no answer from the user."""
-    yes = {"yes", "y"}
-    no = {"no", "n"}
-
     output_fn(question)
     while True:
-        choice = input().lower()
-        if choice == "" and default is not None:
-            return default
-        if choice in yes:
-            return True
-        if choice in no:
-            return False
+        answer = _interpret_yesno(input(), default)
+        if answer is not None:
+            return answer
         output_fn("Please respond with y/yes or n/no.")
 
 
-def prompt_with_timeout(question: str, timeout: int, default: bool | None = None, output_fn=print) -> bool:
-    """Ask the user a question and timeout if they don't respond."""
+class _PromptTimeout(Exception):
+    """Raised by the SIGALRM handler when the user does not answer in time."""
 
+
+def _ask_yesno_until_alarm(question: str, timeout: int, default: bool | None, output_fn) -> bool | None:
     def handler(signum, frame):
-        raise AirflowException(f"Timeout {timeout}s reached")
+        raise _PromptTimeout
 
     signal.signal(signal.SIGALRM, handler)
     signal.alarm(timeout)
     try:
         return ask_yesno(question, default, output_fn=output_fn)
+    except _PromptTimeout:
+        return None
     finally:
         signal.alarm(0)
+
+
+def _ask_yesno_until_deadline_windows(
+    question: str, timeout: int, default: bool | None, output_fn
+) -> bool | None:
+    """Read the console with ``msvcrt`` until a valid answer or ``timeout``, as Windows has no SIGALRM."""
+    if sys.platform == "win32":
+        output_fn(question)
+        deadline = time.monotonic() + timeout
+        typed: list[str] = []
+        while time.monotonic() < deadline:
+            if not msvcrt.kbhit():
+                time.sleep(0.05)
+                continue
+            char = msvcrt.getwche()
+            if char not in ("\r", "\n"):
+                if char == "\b" and typed:
+                    typed.pop()
+                elif char != "\b":
+                    typed.append(char)
+                continue
+            msvcrt.putwch("\n")
+            answer = _interpret_yesno("".join(typed), default)
+            if answer is not None:
+                return answer
+            typed.clear()
+            output_fn("Please respond with y/yes or n/no.")
+        return None
+    raise RuntimeError("The console reader needs msvcrt, which exists only on Windows.")
+
+
+def prompt_with_timeout(question: str, timeout: int, default: bool | None = None, output_fn=print) -> bool:
+    """Ask the user a question and timeout if they don't respond."""
+    if sys.platform == "win32":
+        answer = _ask_yesno_until_deadline_windows(question, timeout, default, output_fn)
+    else:
+        answer = _ask_yesno_until_alarm(question, timeout, default, output_fn)
+    if answer is None:
+        raise TimeoutError(f"Timeout {timeout}s reached")
+    return answer
 
 
 @overload

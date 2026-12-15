@@ -38,10 +38,9 @@ if not IS_WINDOWS:
     import tty
 
 from collections.abc import Generator
-from contextlib import contextmanager
+from contextlib import contextmanager, suppress
 
 import psutil
-from lockfile.pidlockfile import PIDLockFile
 
 from airflow.configuration import conf
 from airflow.exceptions import AirflowException
@@ -232,6 +231,11 @@ def execute_interactive(cmd: list[str], **kwargs) -> None:
     """
     log.info("Executing cmd: %s", " ".join(shlex.quote(c) for c in cmd))
 
+    if IS_WINDOWS:
+        # No pty on Windows: the child shares this console, which restores its own state on exit.
+        subprocess.call(cmd, **kwargs)
+        return
+
     old_tty = termios.tcgetattr(sys.stdin)
     old_sigint_handler = signal.getsignal(signal.SIGINT)
     old_winch_handler = signal.getsignal(signal.SIGWINCH)
@@ -351,21 +355,20 @@ def check_if_pidfile_process_is_running(pid_file: str, process_name: str):
     :param process_name: name used in exception if process is up and
         running
     """
-    pid_lock_file = PIDLockFile(path=pid_file)
-    # If file exists
-    if pid_lock_file.is_locked():
-        # Read the pid
-        pid = pid_lock_file.read_pid()
-        if pid is None:
-            return
-        try:
-            # Check if process is still running
-            proc = psutil.Process(pid)
-            if proc.is_running():
-                raise AirflowException(f"The {process_name} is already running under PID {pid}.")
-        except psutil.NoSuchProcess:
-            # If process is dead remove the pidfile
-            pid_lock_file.break_lock()
+    try:
+        with open(pid_file) as f:
+            pid = int(f.readline().strip())
+    except (OSError, ValueError):
+        return
+    try:
+        # Check if process is still running
+        proc = psutil.Process(pid)
+        if proc.is_running():
+            raise AirflowException(f"The {process_name} is already running under PID {pid}.")
+    except psutil.NoSuchProcess:
+        # If process is dead remove the pidfile
+        with suppress(FileNotFoundError):
+            os.remove(pid_file)
 
 
 def set_new_process_group() -> None:

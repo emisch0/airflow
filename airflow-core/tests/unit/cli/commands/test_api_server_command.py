@@ -422,6 +422,23 @@ class TestCliApiServer(_CommonCLIUvicornTestClass):
 
         mock_run_gunicorn.assert_not_called()
 
+    def test_gunicorn_server_type_rejected_on_windows(self, monkeypatch):
+        args = self.parser.parse_args(["api-server"])
+        monkeypatch.setattr(sys, "platform", "win32")
+
+        with (
+            conf_vars({("api", "server_type"): "gunicorn"}),
+            mock.patch.object(
+                api_server_command, "_run_api_server_with_gunicorn", autospec=True
+            ) as mock_run_gunicorn,
+            pytest.raises(AirflowConfigException, match="not supported on Windows"),
+        ):
+            api_server_command._run_api_server(
+                args, apps="all", num_workers=1, worker_timeout=120, proxy_headers=False
+            )
+
+        mock_run_gunicorn.assert_not_called()
+
     @pytest.fixture
     def ssl_cert_key_and_ca(self, tmp_path):
         cert_path, key_path, ca_path = tmp_path / "_.crt", tmp_path / "_.key", tmp_path / "ca.crt"

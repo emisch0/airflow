@@ -1168,13 +1168,15 @@ class SchedulerJobRunner(BaseJobRunner, LoggingMixin):
         resetter = ExitStack()
         prev_int = signal.signal(signal.SIGINT, self._exit_gracefully)
         prev_term = signal.signal(signal.SIGTERM, self._exit_gracefully)
-        prev_usr2 = signal.signal(signal.SIGUSR2, self._debug_dump)
-
         resetter.callback(signal.signal, signal.SIGINT, prev_int)
         resetter.callback(signal.signal, signal.SIGTERM, prev_term)
-        resetter.callback(signal.signal, signal.SIGUSR2, prev_usr2)
 
-        if self._enable_tracemalloc:
+        # Windows has no SIGUSR1 or SIGUSR2, so the debug dump and memory log are unavailable there.
+        if hasattr(signal, "SIGUSR2"):
+            prev_usr2 = signal.signal(signal.SIGUSR2, self._debug_dump)
+            resetter.callback(signal.signal, signal.SIGUSR2, prev_usr2)
+
+        if self._enable_tracemalloc and hasattr(signal, "SIGUSR1"):
             prev = signal.signal(signal.SIGUSR1, self._log_memory_usage)
             resetter.callback(signal.signal, signal.SIGUSR1, prev)
 

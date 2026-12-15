@@ -17,11 +17,14 @@
 from __future__ import annotations
 
 import signal
+import sys
 from argparse import Namespace
 from collections.abc import Callable
 
-from daemon import daemon
-from daemon.pidfile import TimeoutPIDLockFile
+if sys.platform != "win32":
+    # python-daemon imports the Unix-only pwd and resource modules.
+    from daemon import daemon
+    from daemon.pidfile import TimeoutPIDLockFile
 
 from airflow import settings
 from airflow.utils.cli import setup_locations, setup_logging, sigint_handler, sigquit_handler
@@ -49,6 +52,11 @@ def run_command_with_daemon_option(
         If not specified, a file path is generated with the default pattern.
     """
     if args.daemon:
+        if sys.platform == "win32":
+            raise SystemExit(
+                f"--daemon is not supported on Windows. Run the {process_name} in the foreground, "
+                "or install it as a Windows service."
+            )
         pid = pid_file or args.pid if pid_file is not None or args.pid is not None else None
         pid, stdout, stderr, log_file = setup_locations(
             process=process_name, pid=pid, stdout=args.stdout, stderr=args.stderr, log=args.log_file
@@ -78,5 +86,8 @@ def run_command_with_daemon_option(
     else:
         signal.signal(signal.SIGINT, sigint_handler)
         signal.signal(signal.SIGTERM, sigint_handler)
-        signal.signal(signal.SIGQUIT, sigquit_handler)
+        # Windows has no SIGQUIT; Ctrl+Break (SIGBREAK) is its console equivalent.
+        stack_dump_signal = getattr(signal, "SIGQUIT", None) or getattr(signal, "SIGBREAK", None)
+        if stack_dump_signal is not None:
+            signal.signal(stack_dump_signal, sigquit_handler)
         callback()

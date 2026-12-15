@@ -329,7 +329,7 @@ class TriggererJobRunner(BaseJobRunner, LoggingMixin):
         else:
             self.log.warning("Forcing exit due to second exit signal %s", signum)
             if self.trigger_runner:
-                self.trigger_runner.kill(signal.SIGKILL)
+                self.trigger_runner.kill(supervisor.SIGKILL)
             sys.exit(os.EX_SOFTWARE)
 
     def _execute(self) -> int | None:
@@ -1131,7 +1131,7 @@ class TriggerRunnerSupervisor(WatchedSubprocess):
         try:
             super().kill(signal_to_send, escalation_delay, force)
         finally:
-            if signal_to_send == signal.SIGKILL:
+            if signal_to_send == supervisor.SIGKILL:
                 # Cancel from the snapshot, never shutdown(): its lock is held by an interrupted submit().
                 # In-flight uploads are not interrupted, so the exit still waits for them to finish.
                 with self._pending_log_uploads_lock:

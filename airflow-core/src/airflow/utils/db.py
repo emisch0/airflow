@@ -986,7 +986,7 @@ def check_and_run_migrations():
                         file=sys.stderr,
                     )
                     sys.exit(1)
-        except AirflowException:
+        except TimeoutError:
             pass
     elif source_heads != db_heads:
         from airflow.version import version

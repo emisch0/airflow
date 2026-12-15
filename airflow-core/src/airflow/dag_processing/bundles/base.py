@@ -17,7 +17,6 @@
 
 from __future__ import annotations
 
-import fcntl
 import logging
 import os
 import shutil
@@ -27,7 +26,6 @@ from abc import ABC, abstractmethod
 from contextlib import contextmanager
 from dataclasses import dataclass, field
 from datetime import timedelta
-from fcntl import LOCK_SH, LOCK_UN, flock
 from operator import attrgetter
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
@@ -35,6 +33,7 @@ from typing import TYPE_CHECKING, Any
 import pendulum
 from pendulum.parsing import ParserError
 
+from airflow._shared.file_lock import LOCK_EX, LOCK_NB, LOCK_SH, LOCK_UN, flock
 from airflow.configuration import conf
 
 if TYPE_CHECKING:
@@ -167,7 +166,7 @@ class BundleUsageTrackingManager:
         try:
             log_info("removing stale bundle.")
             with open(info.lock_file_path, "a") as f:
-                flock(f, fcntl.LOCK_EX | fcntl.LOCK_NB)  # exclusive lock, do not wait
+                flock(f, LOCK_EX | LOCK_NB)  # exclusive lock, do not wait
                 # remove the actual bundle copy
                 shutil.rmtree(bundle_version_path)
                 # remove the lock file
@@ -455,12 +454,12 @@ class BaseDagBundle(ABC):
 
         with open(lock_file_path, "w") as lock_file:
             # Exclusive lock - blocks until it is available
-            fcntl.flock(lock_file, fcntl.LOCK_EX)
+            flock(lock_file, LOCK_EX)
             try:
                 self._locked = True
                 yield
             finally:
-                fcntl.flock(lock_file, LOCK_UN)
+                flock(lock_file, LOCK_UN)
                 self._locked = False
 
     def __repr__(self):

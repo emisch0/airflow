@@ -163,6 +163,7 @@ apache-airflow-providers-zendesk = false
 apache-airflow-scripts = false
 apache-airflow-shared-configuration = false
 apache-airflow-shared-dagnode = false
+apache-airflow-shared-file-lock = false
 apache-airflow-shared-listeners = false
 apache-airflow-shared-logging = false
 apache-airflow-shared-module-loading = false
@@ -312,6 +313,7 @@ members = [
     "apache-airflow-scripts",
     "apache-airflow-shared-configuration",
     "apache-airflow-shared-dagnode",
+    "apache-airflow-shared-file-lock",
     "apache-airflow-shared-listeners",
     "apache-airflow-shared-logging",
     "apache-airflow-shared-module-loading",
@@ -1610,6 +1612,7 @@ ci-image = [
     { name = "apache-airflow-scripts" },
     { name = "apache-airflow-shared-configuration" },
     { name = "apache-airflow-shared-dagnode" },
+    { name = "apache-airflow-shared-file-lock" },
     { name = "apache-airflow-shared-listeners" },
     { name = "apache-airflow-shared-logging" },
     { name = "apache-airflow-shared-module-loading" },
@@ -1639,6 +1642,7 @@ dev = [
     { name = "apache-airflow-scripts" },
     { name = "apache-airflow-shared-configuration" },
     { name = "apache-airflow-shared-dagnode" },
+    { name = "apache-airflow-shared-file-lock" },
     { name = "apache-airflow-shared-listeners" },
     { name = "apache-airflow-shared-logging" },
     { name = "apache-airflow-shared-module-loading" },
@@ -1933,6 +1937,7 @@ ci-image = [
     { name = "apache-airflow-scripts", editable = "scripts" },
     { name = "apache-airflow-shared-configuration", editable = "shared/configuration" },
     { name = "apache-airflow-shared-dagnode", editable = "shared/dagnode" },
+    { name = "apache-airflow-shared-file-lock", editable = "shared/file_lock" },
     { name = "apache-airflow-shared-listeners", editable = "shared/listeners" },
     { name = "apache-airflow-shared-logging", editable = "shared/logging" },
     { name = "apache-airflow-shared-module-loading", editable = "shared/module_loading" },
@@ -1962,6 +1967,7 @@ dev = [
     { name = "apache-airflow-scripts", editable = "scripts" },
     { name = "apache-airflow-shared-configuration", editable = "shared/configuration" },
     { name = "apache-airflow-shared-dagnode", editable = "shared/dagnode" },
+    { name = "apache-airflow-shared-file-lock", editable = "shared/file_lock" },
     { name = "apache-airflow-shared-listeners", editable = "shared/listeners" },
     { name = "apache-airflow-shared-logging", editable = "shared/logging" },
     { name = "apache-airflow-shared-module-loading", editable = "shared/module_loading" },
@@ -2086,7 +2092,6 @@ dependencies = [
     { name = "lazy-object-proxy" },
     { name = "libcst" },
     { name = "linkify-it-py" },
-    { name = "lockfile" },
     { name = "methodtools" },
     { name = "msgspec" },
     { name = "natsort" },
@@ -2227,7 +2232,6 @@ requires-dist = [
     { name = "libcst", marker = "python_full_version < '3.14'", specifier = ">=1.8.2" },
     { name = "libcst", marker = "python_full_version >= '3.14'", specifier = ">=1.8.6" },
     { name = "linkify-it-py", specifier = ">=2.0.0" },
-    { name = "lockfile", specifier = ">=0.12.2" },
     { name = "memray", marker = "extra == 'memray'", specifier = ">=1.19.0" },
     { name = "methodtools", specifier = ">=0.4.7" },
     { name = "msgspec", specifier = ">=0.19.0" },
@@ -9353,6 +9357,25 @@ mypy = [
 
 [package.metadata]
 requires-dist = [{ name = "structlog", specifier = ">=26.1.0" }]
+
+[package.metadata.requires-dev]
+dev = [{ name = "apache-airflow-devel-common", editable = "devel-common" }]
+mypy = [{ name = "apache-airflow-devel-common", extras = ["mypy"], editable = "devel-common" }]
+
+[[package]]
+name = "apache-airflow-shared-file-lock"
+version = "0.0"
+source = { editable = "shared/file_lock" }
+
+[package.dev-dependencies]
+dev = [
+    { name = "apache-airflow-devel-common" },
+]
+mypy = [
+    { name = "apache-airflow-devel-common", extra = ["mypy"] },
+]
+
+[package.metadata]
 
 [package.metadata.requires-dev]
 dev = [{ name = "apache-airflow-devel-common", editable = "devel-common" }]

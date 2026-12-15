@@ -17,7 +17,9 @@
 
 from __future__ import annotations
 
+import contextlib
 import inspect
+import io
 import json
 import logging
 import os
@@ -172,6 +174,7 @@ from airflow.sdk.execution_time.comms import (
     XComResult,
     XComSequenceIndexResult,
     XComSequenceSliceResult,
+    _get_supervisor_socket_fileno,
     _RequestFrame,
     _ResponseFrame,
 )
@@ -7215,3 +7218,309 @@ class TestLengthPrefixedFrameReader:
                 break
 
         assert received == [_RequestFrame(id=42, body={"key": "foo"})]
+
+
+_SPAWNS_SLEEPING_GRANDCHILD = """
+import subprocess, sys, time
+grandchild = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(600)"])
+print(grandchild.pid, flush=True)
+time.sleep(600)
+"""
+
+
+@pytest.fixture
+def process_with_grandchild():
+    """A real child process that has started a grandchild; yields the child's Popen and the grandchild's pid."""
+    child = subprocess.Popen([sys.executable, "-c", _SPAWNS_SLEEPING_GRANDCHILD], stdout=subprocess.PIPE)
+    grandchild_pid = None
+    try:
+        assert child.stdout is not None
+        grandchild_pid = int(child.stdout.readline())
+        yield child, grandchild_pid
+    finally:
+        if grandchild_pid is not None:
+            with contextlib.suppress(psutil.NoSuchProcess):
+                psutil.Process(grandchild_pid).kill()
+        if child.poll() is None:
+            child.kill()
+        child.wait(timeout=30)
+        if child.stdout is not None:
+            child.stdout.close()
+
+
+class _FakeShareableSocket:
+    """Stands in for a Windows socket: ``share()`` exists only on Windows."""
+
+    def __init__(self, name: str):
+        self.name = name
+        self.shared_with: list[int] = []
+
+    def share(self, pid: int) -> bytes:
+        self.shared_with.append(pid)
+        return f"{self.name}-for-{pid}".encode()
+
+
+class TestWindowsSocketHandOff:
+    def test_round_trip(self, monkeypatch):
+        socks = [_FakeShareableSocket(name) for name in ("requests", "stdout", "stderr", "logs")]
+        stream = io.BytesIO()
+        supervisor._send_shared_sockets(stream, 42, *socks)  # type: ignore[arg-type]
+        stream.seek(0)
+        monkeypatch.setattr(sys, "platform", "win32")
+        monkeypatch.setattr(supervisor, "fromshare", lambda data: data.decode(), raising=False)
+
+        received = supervisor._receive_shared_sockets(stream)
+
+        assert received == ("requests-for-42", "stdout-for-42", "stderr-for-42", "logs-for-42")
+        assert all(sock.shared_with == [42] for sock in socks)
+
+    def test_truncated_hand_off_raises(self, monkeypatch):
+        stream = io.BytesIO()
+        supervisor._send_shared_sockets(stream, 42, _FakeShareableSocket("requests"))  # type: ignore[arg-type]
+        stream = io.BytesIO(stream.getvalue()[:-1])
+        monkeypatch.setattr(sys, "platform", "win32")
+        monkeypatch.setattr(supervisor, "fromshare", lambda data: data, raising=False)
+
+        with pytest.raises(EOFError, match="after 14 of 15 bytes"):
+            supervisor._receive_shared_sockets(stream)
+
+    def test_receiving_refuses_to_run_off_windows(self, monkeypatch):
+        monkeypatch.setattr(sys, "platform", "linux")
+        with pytest.raises(RuntimeError, match="only be received on Windows"):
+            supervisor._receive_shared_sockets(io.BytesIO())
+
+
+class TestSpawnWindowsChild:
+    @pytest.fixture
+    def socks(self):
+        return [_FakeShareableSocket(name) for name in ("requests", "stdout", "stderr", "logs")]
+
+    @mock.patch.object(supervisor.subprocess, "Popen", autospec=True)
+    def test_sends_the_sockets_to_the_spawned_bootstrap(self, mock_popen, socks, monkeypatch):
+        monkeypatch.setattr(subprocess, "CREATE_NEW_PROCESS_GROUP", 0x200, raising=False)
+        stdin = io.BytesIO()
+        stdin.close = lambda: None  # type: ignore[method-assign]
+        mock_popen.return_value.stdin = stdin
+        mock_popen.return_value.pid = 4321
+
+        process = supervisor._spawn_windows_child(supervisor._subprocess_main, *socks, new_process_group=True)
+
+        assert process is mock_popen.return_value
+        args, kwargs = mock_popen.call_args
+        assert args[0] == [sys.executable, "-c", supervisor._CHILD_EXEC_BOOTSTRAP]
+        assert (
+            kwargs["env"]["_AIRFLOW_CHILD_TARGET"] == "airflow.sdk.execution_time.supervisor:_subprocess_main"
+        )
+        assert kwargs["stdin"] == subprocess.PIPE
+        assert kwargs["creationflags"] == 0x200
+        monkeypatch.setattr(sys, "platform", "win32")
+        monkeypatch.setattr(supervisor, "fromshare", lambda data: data.decode(), raising=False)
+        stdin.seek(0)
+        assert supervisor._receive_shared_sockets(stdin) == (
+            "requests-for-4321",
+            "stdout-for-4321",
+            "stderr-for-4321",
+            "logs-for-4321",
+        )
+
+    @mock.patch.object(supervisor.subprocess, "Popen", autospec=True)
+    def test_stays_in_the_process_group_unless_asked(self, mock_popen, socks):
+        mock_popen.return_value.stdin = io.BytesIO()
+        mock_popen.return_value.pid = 4321
+
+        supervisor._spawn_windows_child(supervisor._subprocess_main, *socks, new_process_group=False)
+
+        assert mock_popen.call_args.kwargs["creationflags"] == 0
+
+    @mock.patch.object(supervisor.subprocess, "Popen", autospec=True)
+    def test_kills_the_child_when_the_hand_off_fails(self, mock_popen, socks):
+        mock_popen.return_value.stdin = io.BytesIO()
+        mock_popen.return_value.pid = 4321
+        socks[2].share = mock.Mock(spec=socks[2].share, side_effect=OSError("share failed"))  # type: ignore[method-assign]
+
+        with pytest.raises(OSError, match="share failed"):
+            supervisor._spawn_windows_child(supervisor._subprocess_main, *socks, new_process_group=False)
+
+        mock_popen.return_value.kill.assert_called_once_with()
+        assert mock_popen.return_value.stdin.closed
+
+
+class TestWindowsPopenTracker:
+    def test_signal_ends_the_process_and_its_descendants(self, process_with_grandchild):
+        child, grandchild_pid = process_with_grandchild
+        grandchild = psutil.Process(grandchild_pid)
+        tracker = supervisor.WindowsPopenTracker(child)
+
+        tracker.send_signal(signal.SIGINT)
+
+        assert tracker.wait(timeout=30) == -signal.SIGINT
+        grandchild.wait(timeout=30)
+        assert not grandchild.is_running()
+
+    def test_reports_the_first_signal_sent(self, process_with_grandchild):
+        child, _ = process_with_grandchild
+        tracker = supervisor.WindowsPopenTracker(child)
+
+        tracker.send_signal(signal.SIGINT)
+        tracker.send_signal(signal.SIGTERM)
+
+        assert tracker.wait(timeout=30) == -signal.SIGINT
+
+    def test_exit_code_of_a_process_that_exits_by_itself(self):
+        tracker = supervisor.WindowsPopenTracker(
+            subprocess.Popen([sys.executable, "-c", "raise SystemExit(3)"])
+        )
+
+        assert tracker.wait(timeout=30) == 3
+        tracker.send_signal(signal.SIGTERM)
+        assert tracker.wait(timeout=30) == 3
+
+    def test_wait_times_out_while_the_process_runs(self, process_with_grandchild):
+        child, _ = process_with_grandchild
+        tracker = supervisor.WindowsPopenTracker(child)
+
+        with pytest.raises(tracker.TimeoutExpired):
+            tracker.wait(timeout=0)
+
+
+class TestWindowsChildSide:
+    def test_child_exec_main_receives_sockets_and_names_the_requests_socket(self, monkeypatch):
+        requests, peer = socket.socketpair()
+        monkeypatch.setattr(sys, "platform", "win32")
+        monkeypatch.setenv("_AIRFLOW_CHILD_TARGET", "airflow.sdk.execution_time.supervisor:_subprocess_main")
+        monkeypatch.delenv("__AIRFLOW_SUPERVISOR_FD", raising=False)
+        monkeypatch.setattr(supervisor, "_make_process_nondumpable", lambda: None)
+        monkeypatch.setattr(
+            supervisor, "_receive_shared_sockets", lambda stream: (requests, "stdout", "stderr", "logs")
+        )
+        calls = []
+
+        def fake_fork_main(*args):
+            calls.append(args)
+            raise SystemExit(0)
+
+        monkeypatch.setattr(supervisor, "_fork_main", fake_fork_main)
+
+        try:
+            with pytest.raises(SystemExit):
+                supervisor._child_exec_main()
+            assert calls == [(requests, "stdout", "stderr", "logs", supervisor._subprocess_main)]
+            assert os.environ["__AIRFLOW_SUPERVISOR_FD"] == str(requests.fileno())
+        finally:
+            requests.close()
+            peer.close()
+
+    def test_std_streams_write_to_the_supervisor_sockets(self, monkeypatch):
+        out_child, out_parent = socket.socketpair()
+        err_child, err_parent = socket.socketpair()
+        monkeypatch.setattr(sys, "platform", "win32")
+        monkeypatch.setattr(sys, "stdin", sys.stdin)
+        monkeypatch.setattr(sys, "stdout", sys.stdout)
+        monkeypatch.setattr(sys, "stderr", sys.stderr)
+        try:
+            supervisor._reopen_std_io_handles(None, out_child, err_child)
+            print("to stdout")
+            print("to stderr", file=sys.stderr)
+            sys.stdout.close()
+            sys.stderr.close()
+            sys.stdin.close()
+            out_child.close()
+            err_child.close()
+
+            assert out_parent.recv(100) == b"to stdout\n"
+            assert err_parent.recv(100) == b"to stderr\n"
+        finally:
+            out_parent.close()
+            err_parent.close()
+
+    @mock.patch("airflow.sdk.log.configure_logging", autospec=True)
+    @mock.patch("airflow.sdk.log.reset_logging", autospec=True)
+    def test_logs_channel_accepts_a_socket(self, mock_reset, mock_configure):
+        child, parent = socket.socketpair()
+        try:
+            supervisor._configure_logs_over_json_channel(child)
+
+            output = mock_configure.call_args.kwargs["output"]
+            output.write(b'{"event": "hi"}\n')
+            assert parent.recv(100) == b'{"event": "hi"}\n'
+        finally:
+            child.close()
+            parent.close()
+
+    def test_comms_decoder_finds_the_socket_named_by_the_supervisor(self, monkeypatch):
+        monkeypatch.setattr(sys, "platform", "win32")
+        monkeypatch.setenv("__AIRFLOW_SUPERVISOR_FD", "1234")
+
+        assert _get_supervisor_socket_fileno() == 1234
+
+
+class TestWindowsSupervisorSide:
+    @mock.patch.object(supervisor, "_spawn_windows_child", autospec=True)
+    def test_start_spawns_instead_of_forking(self, mock_spawn, monkeypatch, process_with_grandchild):
+        child, _ = process_with_grandchild
+        mock_spawn.return_value = child
+        monkeypatch.setattr(sys, "platform", "win32")
+        fork = mock.patch.object(
+            supervisor.os, "fork", autospec=True, side_effect=AssertionError("Windows cannot fork")
+        )
+
+        with fork:
+            proc = supervisor.WatchedSubprocess.start(
+                id=uuid7(), target=supervisor._subprocess_main, use_exec=False, new_process_group=True
+            )
+
+        assert proc.pid == child.pid
+        assert isinstance(proc._process, supervisor.WindowsPopenTracker)
+        assert mock_spawn.call_args.args[0] is supervisor._subprocess_main
+        assert mock_spawn.call_args.kwargs == {"new_process_group": True}
+        proc._process.send_signal(signal.SIGTERM)
+
+    def test_should_use_exec_on_windows(self, monkeypatch):
+        monkeypatch.setattr(sys, "platform", "win32")
+        assert supervisor._should_use_exec() is True
+
+    def test_signal_process_tree_falls_back_on_windows(self, monkeypatch):
+        monkeypatch.setattr(sys, "platform", "win32")
+        fallback = mock.Mock(spec=lambda sig: None)
+
+        supervisor.signal_process_tree(12345, signal.SIGTERM, fallback=fallback)
+
+        fallback.assert_called_once_with(signal.SIGTERM)
+
+    def test_empty_selector_waits_instead_of_selecting(self, monkeypatch):
+        monkeypatch.setattr(sys, "platform", "win32")
+        proc = ActivitySubprocess(
+            process_log=mock.MagicMock(spec=FilteringBoundLogger),
+            id=TI_ID,
+            pid=12345,
+            stdin=mock.Mock(spec=socket.socket),
+            client=mock.Mock(spec=sdk_client.Client),
+            process=mock.Mock(spec=ProcessTracker, TimeoutExpired=psutil.TimeoutExpired),
+        )
+        proc.selector = mock.Mock(spec=selectors.DefaultSelector)
+        proc.selector.get_map.return_value = {}
+        proc._process.wait.side_effect = psutil.TimeoutExpired(0)
+
+        with mock.patch.object(supervisor, "time", autospec=True) as mock_time:
+            assert proc._service_subprocess(max_wait_time=0.5) is None
+
+        proc.selector.select.assert_not_called()
+        mock_time.sleep.assert_called_once_with(0.5)
+
+    @mock.patch.object(ActivitySubprocess, "_service_subprocess", autospec=True, return_value=None)
+    @mock.patch.object(ActivitySubprocess, "_signal_subprocess", autospec=True)
+    def test_kill_escalation_skips_a_duplicate_sigkill(self, mock_signal, mock_service, monkeypatch):
+        """Where SIGKILL is SIGTERM (Windows), forcing a kill sends SIGTERM once, not twice."""
+        monkeypatch.setattr(supervisor, "SIGKILL", signal.SIGTERM)
+        proc = ActivitySubprocess(
+            process_log=mock.MagicMock(spec=FilteringBoundLogger),
+            id=TI_ID,
+            pid=12345,
+            stdin=mock.Mock(spec=socket.socket),
+            client=mock.Mock(spec=sdk_client.Client),
+            process=mock.Mock(spec=ProcessTracker, pid=12345, ProcessNotFound=psutil.NoSuchProcess),
+        )
+
+        proc.kill(signal.SIGINT, escalation_delay=0, force=True)
+
+        assert [c.args[1] for c in mock_signal.call_args_list] == [signal.SIGINT, signal.SIGTERM]

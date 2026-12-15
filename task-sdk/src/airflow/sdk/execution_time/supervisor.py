@@ -30,6 +30,8 @@ import os
 import pkgutil
 import selectors
 import signal
+import struct
+import subprocess
 import sys
 import threading
 import time
@@ -41,8 +43,9 @@ from contextvars import ContextVar
 from datetime import UTC, datetime
 from enum import Enum, auto
 from http import HTTPStatus
-from socket import socket, socketpair
+from socket import SHUT_RDWR, socket, socketpair
 from typing import (
+    IO,
     TYPE_CHECKING,
     Any,
     BinaryIO,
@@ -191,6 +194,9 @@ from opentelemetry.trace.propagation.tracecontext import TraceContextTextMapProp
 
 _trace_propagator = TraceContextTextMapPropagator()
 
+if sys.platform == "win32":
+    from socket import fromshare
+
 if TYPE_CHECKING:
     from contextlib import AbstractContextManager
     from typing import Self
@@ -283,6 +289,7 @@ def _handle_mask_secret_request(
 
 
 __all__ = [
+    "SIGKILL",
     "ActivitySubprocess",
     "RequestHandler",
     "RequestResult",
@@ -294,6 +301,12 @@ __all__ = [
 ]
 
 log: FilteringBoundLogger = structlog.get_logger(logger_name="supervisor")
+
+SIGKILL: signal.Signals = getattr(signal, "SIGKILL", signal.SIGTERM)
+"""
+``signal.SIGKILL`` where it exists. Windows has no SIGKILL; ``SIGTERM`` already ends a process there
+without letting it clean up, the same as SIGKILL elsewhere.
+"""
 
 HEARTBEAT_TIMEOUT: int = conf.getint("scheduler", "task_instance_heartbeat_timeout")
 # Don't heartbeat more often than this
@@ -392,16 +405,22 @@ def _reset_signals():
     sys.excepthook = sys.__excepthook__
     signal.signal(signal.SIGINT, signal.SIG_DFL)
     signal.signal(signal.SIGTERM, signal.SIG_DFL)
-    signal.signal(signal.SIGUSR2, signal.SIG_DFL)
+    if hasattr(signal, "SIGUSR2"):
+        signal.signal(signal.SIGUSR2, signal.SIG_DFL)
 
 
-def _configure_logs_over_json_channel(log_fd: int):
+def _configure_logs_over_json_channel(log_fd: int | socket):
     # A channel that the task can send JSON-formatted logs over.
     #
     # JSON logs sent this way will be handled nicely
     from airflow.sdk.log import configure_logging, reset_logging
 
-    log_io = os.fdopen(log_fd, "wb", buffering=0)
+    # A socket object rather than an FD on Windows, where a socket handle is not a file descriptor.
+    log_io = (
+        log_fd.makefile("wb", buffering=0)
+        if isinstance(log_fd, socket)
+        else os.fdopen(log_fd, "wb", buffering=0)
+    )
     reset_logging()
     configure_logging(json_output=True, output=log_io, sending_to_supervisor=True)
 
@@ -409,6 +428,9 @@ def _configure_logs_over_json_channel(log_fd: int):
 def _reopen_std_io_handles(child_stdin, child_stdout, child_stderr):
     # Ensure that sys.stdout et al (and the underlying filehandles for C libraries etc) are connected to the
     # pipes from the supervisor
+    if sys.platform == "win32":
+        _reopen_std_io_handles_windows(child_stdout, child_stderr)
+        return
     for handle_name, fd, sock, mode in (
         # Yes, we want to re-open stdin in write mode! This is cause it is a bi-directional socket, so we can
         # read and write to it.
@@ -424,6 +446,18 @@ def _reopen_std_io_handles(child_stdin, child_stdout, child_stderr):
         binary = os.fdopen(fd, mode + "b")
         handle = io.TextIOWrapper(binary, line_buffering=True)
         setattr(sys, handle_name, handle)
+
+
+def _reopen_std_io_handles_windows(child_stdout: socket, child_stderr: socket) -> None:
+    """
+    Point ``sys.stdout`` and ``sys.stderr`` at the supervisor's sockets.
+
+    A socket cannot be placed on FDs 1 and 2 on Windows, so only Python-level writes are captured:
+    output that C code writes to the FDs directly goes to the supervisor's own console instead.
+    """
+    sys.stdin = open(os.devnull)
+    sys.stdout = child_stdout.makefile("w", buffering=1, encoding="utf-8", errors="backslashreplace")
+    sys.stderr = child_stderr.makefile("w", buffering=1, encoding="utf-8", errors="backslashreplace")
 
 
 def _get_last_chance_stderr() -> TextIO:
@@ -531,7 +565,7 @@ def _fork_main(
     requests: socket,
     child_stdout: socket,
     child_stderr: socket,
-    log_fd: int,
+    log_fd: int | socket,
     target: Callable[[], None],
 ) -> NoReturn:
     """
@@ -568,10 +602,15 @@ def _fork_main(
 
         # Explicitly close the child-end of our supervisor sockets so
         # the parent sees EOF on "logs" channel.
-        with suppress(OSError):
-            os.close(log_fd)
-        with suppress(OSError):
-            os.close(requests.fileno())
+        if isinstance(log_fd, socket):
+            for sock in (log_fd, requests):
+                with suppress(OSError):
+                    sock.shutdown(SHUT_RDWR)
+        else:
+            with suppress(OSError):
+                os.close(log_fd)
+            with suppress(OSError):
+                os.close(requests.fileno())
         os._exit(n)
 
     if hasattr(atexit, "_clear"):
@@ -618,7 +657,7 @@ def _fork_main(
             exit(125)
 
 
-_FORK_EXEC_PLATFORMS = {"darwin"}
+_FORK_EXEC_PLATFORMS = {"darwin", "win32"}
 """Platforms where we fork+exec instead of bare ``os.fork`` for task execution.
 
 macOS system libraries (Security.framework, CoreFoundation, ``_scproxy``) use
@@ -634,6 +673,10 @@ are remapped onto fixed FDs the spawned child reconstructs, via ``posix_spawn``'
 own ``file_actions`` (``POSIX_SPAWN_DUP2``): 0 (requests/stdin), 1 (stdout),
 2 (stderr), 3 (structured logs) -- no separate ``set_inheritable`` call is
 needed, since the remapping runs as part of the spawn itself.
+
+Windows has neither ``fork`` nor ``posix_spawn``: there the child is started with
+:class:`subprocess.Popen` and receives its sockets through ``socket.share()`` instead of
+inherited FDs (see :func:`_spawn_windows_child`).
 
 Task execution (``ActivitySubprocess``), the DAG processor
 (``DagFileProcessorProcess``) and the triggerer (``TriggerRunnerSupervisor``)
@@ -714,12 +757,18 @@ def _child_exec_main():
     # The bootstrap already restored PR_SET_DUMPABLE before importing Airflow; this is the
     # logged fallback (posix_spawn's own exec had reset what supervise_task() set beforehand).
     _make_process_nondumpable()
+    target = _resolve_child_target(os.environ.pop("_AIRFLOW_CHILD_TARGET", ""))
+
+    if sys.platform == "win32":
+        child_requests, child_stdout, child_stderr, child_logs = _receive_shared_sockets(sys.stdin.buffer)
+        # CommsDecoder finds the requests socket here, as Windows has no FD 0 to inherit it on.
+        os.environ[_SUPERVISOR_FD_ENV_VAR] = str(child_requests.fileno())
+        _fork_main(child_requests, child_stdout, child_stderr, child_logs, target)
+
     # FDs 0, 1, 2 were remapped onto the socketpairs by posix_spawn's file_actions.
     child_requests = socket(fileno=0)
     child_stdout = socket(fileno=1)
     child_stderr = socket(fileno=2)
-
-    target = _resolve_child_target(os.environ.pop("_AIRFLOW_CHILD_TARGET", ""))
 
     # _fork_main always exits via os._exit(), so the socket objects above are
     # never GC'd (which would close their underlying FDs). This is safe but
@@ -728,6 +777,70 @@ def _child_exec_main():
     # FD 3 is the inherited structured-log socket; _fork_main configures logging
     # over it just as it would with the FD inherited across a bare fork.
     _fork_main(child_requests, child_stdout, child_stderr, 3, target)
+
+
+_SUPERVISOR_FD_ENV_VAR = "__AIRFLOW_SUPERVISOR_FD"
+_SHARED_SOCKET_LENGTH = struct.Struct("!I")
+
+
+def _send_shared_sockets(stream: IO[bytes], pid: int, *socks: socket) -> None:
+    """Write each socket, duplicated for process ``pid`` with ``socket.share``, as a length-prefixed frame."""
+    for sock in socks:
+        shared = sock.share(pid)  # type: ignore[attr-defined]
+        stream.write(_SHARED_SOCKET_LENGTH.pack(len(shared)) + shared)
+    stream.flush()
+
+
+def _read_exactly(stream: IO[bytes], size: int) -> bytes:
+    data = stream.read(size)
+    if len(data) != size:
+        raise EOFError(f"Supervisor closed the socket hand-off after {len(data)} of {size} bytes")
+    return data
+
+
+def _receive_shared_sockets(stream: IO[bytes]) -> tuple[socket, socket, socket, socket]:
+    """Rebuild the requests, stdout, stderr and logs sockets that :func:`_send_shared_sockets` sent."""
+    if sys.platform == "win32":
+        socks = []
+        for _ in range(4):
+            (size,) = _SHARED_SOCKET_LENGTH.unpack(_read_exactly(stream, _SHARED_SOCKET_LENGTH.size))
+            socks.append(fromshare(_read_exactly(stream, size)))
+        return socks[0], socks[1], socks[2], socks[3]
+    raise RuntimeError("Sockets shared with socket.share() can only be received on Windows.")
+
+
+def _spawn_windows_child(
+    target: Callable[[], None],
+    child_requests: socket,
+    child_stdout: socket,
+    child_stderr: socket,
+    child_logs: socket,
+    *,
+    new_process_group: bool,
+) -> subprocess.Popen[bytes]:
+    """
+    Start a fresh interpreter running ``target`` and hand it the child ends of the four sockets.
+
+    Windows cannot place sockets on a child's FDs, so they are duplicated into the child with
+    ``socket.share`` and sent over its stdin, which the child reads before anything else.
+    """
+    child_env = dict(os.environ, _AIRFLOW_CHILD_TARGET=f"{target.__module__}:{target.__qualname__}")
+    process = subprocess.Popen(
+        [sys.executable, "-c", _CHILD_EXEC_BOOTSTRAP],
+        env=child_env,
+        stdin=subprocess.PIPE,
+        # Like a POSIX process group of its own: Ctrl+C in the console does not reach the child.
+        creationflags=subprocess.CREATE_NEW_PROCESS_GROUP if new_process_group else 0,  # type: ignore[attr-defined]
+    )
+    stdin = cast("IO[bytes]", process.stdin)
+    try:
+        _send_shared_sockets(stdin, process.pid, child_requests, child_stdout, child_stderr, child_logs)
+    except BaseException:
+        process.kill()
+        raise
+    finally:
+        stdin.close()
+    return process
 
 
 class NeverRaised(Exception):
@@ -790,6 +903,47 @@ class PsutilTracker(ProcessTracker):
         return self._impl.wait(timeout)
 
 
+class WindowsPopenTracker(ProcessTracker):
+    """
+    Process tracker for a child started by :func:`_spawn_windows_child`.
+
+    Windows cannot deliver POSIX signals to another process, so every signal ends the child and
+    its descendants (the equivalent of signalling the process group a POSIX child is placed in).
+    The child cannot react to the signal: a task's ``on_kill`` does not run on Windows. The exit
+    code is reported as ``-signal``, as a POSIX child killed by that signal would report it.
+
+    :meta private:
+    """
+
+    ProcessNotFound = NeverRaised
+    TimeoutExpired = subprocess.TimeoutExpired
+
+    def __init__(self, impl: subprocess.Popen[bytes]) -> None:
+        self._impl = impl
+        self._signal_sent: signal.Signals | None = None
+
+    @property
+    def pid(self) -> int:
+        return self._impl.pid
+
+    def send_signal(self, s: signal.Signals) -> None:
+        if self._impl.poll() is not None:
+            return
+        if self._signal_sent is None:
+            self._signal_sent = s
+        with suppress(psutil.NoSuchProcess):
+            for descendant in psutil.Process(self._impl.pid).children(recursive=True):
+                with suppress(psutil.NoSuchProcess):
+                    descendant.kill()
+        self._impl.kill()
+
+    def wait(self, timeout: float | None) -> int:
+        exit_code = self._impl.wait(timeout)
+        if self._signal_sent is not None:
+            return -self._signal_sent
+        return exit_code
+
+
 def signal_process_tree(pid: int, sig: signal.Signals, *, fallback: Callable[[signal.Signals], None]) -> None:
     """
     Deliver ``sig`` to *pid*'s process group, so every process it spawned is reached too.
@@ -797,7 +951,12 @@ def signal_process_tree(pid: int, sig: signal.Signals, *, fallback: Callable[[si
     Calls *fallback* instead when the group cannot be resolved or signalled, and -- critically --
     when *pid* is still in the caller's own process group, because ``killpg`` on our own group
     would signal the caller itself and its siblings.
+
+    Windows has no process groups to signal; *fallback* is called there.
     """
+    if sys.platform == "win32":
+        fallback(sig)
+        return
     try:
         pgid = os.getpgid(pid)
     except (ProcessLookupError, PermissionError):
@@ -933,6 +1092,9 @@ class WatchedSubprocess:
             ``os.killpg``. Task execution opts in; DAG processor and triggerer
             keep the supervisor's process group and are signalled directly.
         """
+        if sys.platform == "win32":
+            # Windows cannot fork, so every child is a fresh interpreter.
+            use_exec = True
         if use_exec and "<" in getattr(target, "__qualname__", "<"):
             # Closures/lambdas (``<locals>`` / ``<lambda>`` in the qualname) and
             # objects without a qualname can't be named for the spawned child.
@@ -947,7 +1109,19 @@ class WatchedSubprocess:
         # Open the socketpair before starting the child, so that it is open when we do.
         child_logs, read_logs = socketpair()
 
-        if use_exec:
+        tracker: ProcessTracker | None = None
+        if use_exec and sys.platform == "win32":
+            windows_process = _spawn_windows_child(
+                target,
+                child_requests,
+                child_stdout,
+                child_stderr,
+                child_logs,
+                new_process_group=new_process_group,
+            )
+            pid = windows_process.pid
+            tracker = WindowsPopenTracker(windows_process)
+        elif use_exec:
             # file_actions run as part of the spawn itself -- no forked child to run
             # imperative dup2 code in. All four source FDs here are guaranteed >= 3
             # (0/1/2 are already open in every launch path), so no dup2 target below
@@ -1026,7 +1200,7 @@ class WatchedSubprocess:
         proc = cls(
             pid=pid,
             stdin=read_requests,
-            process=PsutilTracker(psutil.Process(pid)),
+            process=tracker or PsutilTracker(psutil.Process(pid)),
             process_log=logger,
             start_time=time.monotonic(),
             new_process_group=new_process_group,
@@ -1373,7 +1547,7 @@ class WatchedSubprocess:
             return
 
         # Escalation sequence: SIGINT -> SIGTERM -> SIGKILL
-        escalation_path: list[signal.Signals] = [signal.SIGINT, signal.SIGTERM, signal.SIGKILL]
+        escalation_path: list[signal.Signals] = list(dict.fromkeys([signal.SIGINT, signal.SIGTERM, SIGKILL]))
 
         if force and signal_to_send in escalation_path:
             # Start from `signal_to_send` and escalate to the end of the escalation path
@@ -1448,7 +1622,12 @@ class WatchedSubprocess:
         """
         # Ensure minimum timeout to prevent CPU spike with tight loop when timeout is 0 or negative
         timeout = max(0.01, max_wait_time)
-        events = self.selector.select(timeout=timeout)
+        if sys.platform == "win32" and not self.selector.get_map():
+            # select() on Windows fails when it is given no sockets instead of waiting out the timeout.
+            time.sleep(timeout)
+            events = []
+        else:
+            events = self.selector.select(timeout=timeout)
         for key, _ in events:
             # Retrieve the handler responsible for processing this file object (e.g., stdout, stderr)
             socket_handler, on_close = key.data
@@ -1504,7 +1683,7 @@ class WatchedSubprocess:
             elif name := getattr(self._exit_code, "name", None):
                 message = "Process terminated by signal."
                 level = logging.ERROR
-                if self._exit_code == -signal.SIGKILL:
+                if self._exit_code == -SIGKILL:
                     message += " Likely out of memory error (OOM)."
                     level = logging.CRITICAL
                 message += " For more information, see https://airflow.apache.org/docs/apache-airflow/stable/troubleshooting.html#process-terminated-by-signal."
@@ -1760,7 +1939,7 @@ class ActivitySubprocess(WatchedSubprocess):
             self._last_successful_heartbeat = time.monotonic()
         except Exception as e:
             # On any error kill that subprocess!
-            self.kill(signal.SIGKILL)
+            self.kill(SIGKILL)
             if _is_start_rejected_as_cleared(e):
                 self.process_log.info(_START_REJECTED_AS_CLEARED_MESSAGE)
                 self._terminal_state = SERVER_TERMINATED
@@ -2029,7 +2208,7 @@ class ActivitySubprocess(WatchedSubprocess):
             )
             # Not SIGTERM: the task runner answers it by calling the task's on_kill(), which
             # cancels what the task started before it parked, and then carries on running.
-            self.kill(signal.SIGKILL)
+            self.kill(SIGKILL)
         else:
             reported = self._has_reported_state
             self.process_log.warning(
